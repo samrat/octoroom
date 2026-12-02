@@ -2,11 +2,14 @@ defmodule Octoroom.Agent.Processors.TTS do
   @moduledoc """
   Speaks `Text` frames.
 
+  Implemented as an `Octoroom.Agent.Processor.StateMachine` with states
+  `:idle`, `:speaking`, and `:between_chunks`.
+
   For each chunk it pushes `TTSStarted` (first chunk of a response),
   `TTSText`, `OutputAudio` as the audio streams in, and `TTSStopped` when the
   response is done. Chunks that arrive while one is synthesizing are queued
   and sent as one request, so the voice keeps its prosody across sentences.
-  `LLMResponseEnd` and `End` wait until the queued audio is out.
+  `LLMResponseEnd` and `End` wait in order behind the audio before them.
 
   Options are `Octoroom.Agent.TTS`'s: `:provider` and `:model` (both needed),
   `:voice`, `:api_key` and the provider's own, with
@@ -18,11 +21,11 @@ defmodule Octoroom.Agent.Processors.TTS do
   provider (for tests).
   """
 
-  use Octoroom.Agent.Processor
+  use Octoroom.Agent.Processor.StateMachine
 
   require Logger
 
-  alias Octoroom.Agent.{Frames, TTS}
+  alias Octoroom.Agent.TTS
 
   @chunk_timeout_ms 15_000
 
@@ -32,17 +35,16 @@ defmodule Octoroom.Agent.Processors.TTS do
     {chunk_timeout_ms, opts} = Keyword.pop(opts, :chunk_timeout_ms, @chunk_timeout_ms)
 
     with {:ok, synthesize, info} <- synthesizer(synthesize, opts) do
-      {:ok,
+      {:ok, :idle,
        %{
          synthesize: synthesize,
          provider: info.provider,
          model: info.model,
          voice: info.voice,
          chunk_timeout_ms: chunk_timeout_ms,
-         speaking?: false,
-         started?: false,
-         queue: [],
-         held: []
+         # Ordered FIFO of `{:text, binary}` and `{:marker, frame}` while speaking,
+         # so text from a later response never jumps ahead of an earlier end marker.
+         pending: []
        }}
     end
   end
@@ -76,51 +78,68 @@ defmodule Octoroom.Agent.Processors.TTS do
   defp put_present(opts, key, value), do: Keyword.put(opts, key, value)
 
   @impl true
-  def handle_frame(%Frames.Text{text: text}, :downstream, state) do
+  def state_enter(:speaking, new, data) when new != :speaking,
+    do: {:keep_state, data, [{:cancel_timer, :chunk_timeout}]}
+
+  def state_enter(_old, _new, _data), do: :keep_state_and_data
+
+  @impl true
+  def handle_event(%Frames.Text{text: text}, state, data) do
     if String.trim(text) == "" do
-      {[], state}
+      :keep_state_and_data
     else
-      if state.speaking?,
-        do: {[], %{state | queue: state.queue ++ [text]}},
-        else: speak(text, state)
+      case state do
+        :speaking ->
+          {:keep_state, %{data | pending: data.pending ++ [{:text, text}]}}
+
+        :idle ->
+          {:next_state, :speaking, data, speak_actions(text, true, data)}
+
+        :between_chunks ->
+          {:next_state, :speaking, data, speak_actions(text, false, data)}
+      end
     end
   end
 
-  # Response markers wait for the audio before them.
-  def handle_frame(%module{} = frame, :downstream, %{speaking?: true} = state)
+  # Response markers wait in order behind any audio before them.
+  def handle_event(%module{} = frame, :speaking, data)
       when module in [Frames.LLMResponseEnd, Frames.End],
-      do: {[], %{state | held: state.held ++ [frame]}}
+      do: {:keep_state, %{data | pending: data.pending ++ [{:marker, frame}]}}
 
-  def handle_frame(%Frames.LLMResponseEnd{} = frame, :downstream, state),
-    do: {stopped(state) ++ [{:push, frame, :downstream}], %{state | started?: false}}
+  def handle_event(%module{} = frame, :between_chunks, data)
+      when module in [Frames.LLMResponseEnd, Frames.End],
+      do:
+        {:next_state, :idle, data,
+         [{:push, %Frames.TTSStopped{}, :downstream}, {:push, frame, :downstream}]}
 
-  def handle_frame(%Frames.Interruption{}, _direction, state) do
-    {[{:cancel_timer, :chunk_timeout}],
-     %{state | speaking?: false, started?: false, queue: [], held: []}}
+  def handle_event(%Frames.Interruption{}, _state, data),
+    do: {:next_state, :idle, %{data | pending: []}}
+
+  def handle_event({:async, :speak, {:audio, audio}}, :speaking, _data)
+      when is_binary(audio) and audio != "",
+      do: {:keep_state_and_data, [{:push, %Frames.OutputAudio{audio: audio}, :downstream}]}
+
+  def handle_event({:async, :speak, {:done, :ok}}, :speaking, data),
+    do: drain_pending(data, [])
+
+  def handle_event({:async, :speak, {:done, {:error, reason}}}, :speaking, data),
+    do: chunk_failed(reason, data)
+
+  def handle_event({:async, :speak, {:failed, reason}}, :speaking, data),
+    do: chunk_failed(reason, data)
+
+  def handle_event({:timer, :chunk_timeout}, :speaking, data) do
+    case chunk_failed(:tts_chunk_timeout, data) do
+      {:next_state, next, data, actions} ->
+        {:next_state, next, data, [{:cancel, :speak} | actions]}
+
+      {:keep_state, data, actions} ->
+        {:keep_state, data, [{:cancel, :speak} | actions]}
+    end
   end
 
-  def handle_frame(frame, direction, state), do: {[{:push, frame, direction}], state}
-
-  @impl true
-  def handle_async(:speak, {:audio, audio}, state) when is_binary(audio) and audio != "",
-    do: {[{:push, %Frames.OutputAudio{audio: audio}, :downstream}], state}
-
-  def handle_async(:speak, {:done, :ok}, state), do: finish_chunk(state, [])
-
-  def handle_async(:speak, {:done, {:error, reason}}, state), do: chunk_failed(reason, state)
-  def handle_async(:speak, {:failed, reason}, state), do: chunk_failed(reason, state)
-  def handle_async(_key, _message, state), do: {[], state}
-
-  @impl true
-  def handle_timer(:chunk_timeout, %{speaking?: true} = state) do
-    {effects, state} = chunk_failed(:tts_chunk_timeout, state)
-    {[{:cancel, :speak} | effects], state}
-  end
-
-  def handle_timer(_key, state), do: {[], state}
-
-  defp speak(text, state) do
-    synthesize = state.synthesize
+  defp speak_actions(text, emit_started?, data) do
+    synthesize = data.synthesize
 
     task = fn emit ->
       synthesize.(text, fn
@@ -129,50 +148,47 @@ defmodule Octoroom.Agent.Processors.TTS do
       end)
     end
 
-    started = if state.started?, do: [], else: [{:push, %Frames.TTSStarted{}, :downstream}]
+    started = if emit_started?, do: [{:push, %Frames.TTSStarted{}, :downstream}], else: []
 
     meta = %{
-      provider: state.provider,
-      model: state.model,
-      voice: state.voice,
+      provider: data.provider,
+      model: data.model,
+      voice: data.voice,
       chars: String.length(text)
     }
 
-    {started ++
-       [
-         {:push, %Frames.TTSText{text: text}, :downstream},
-         {:async, :speak, task, meta},
-         {:timer, :chunk_timeout, state.chunk_timeout_ms}
-       ], %{state | speaking?: true, started?: true}}
+    started ++
+      [
+        {:push, %Frames.TTSText{text: text}, :downstream},
+        {:async, :speak, task, meta},
+        {:timer, :chunk_timeout, data.chunk_timeout_ms}
+      ]
   end
 
-  defp chunk_failed(reason, state) do
+  defp chunk_failed(reason, data) do
     Logger.warning("TTS chunk failed: #{inspect(reason)}")
-    finish_chunk(state, [{:error, reason, false}])
+    drain_pending(data, [{:error, reason, false}])
   end
 
-  # Speaks what queued up meanwhile, or releases the held markers.
-  defp finish_chunk(%{queue: []} = state, effects) do
-    state = %{state | speaking?: false}
-    {released, state} = release(state.held, %{state | held: []})
-    {[{:cancel_timer, :chunk_timeout} | effects] ++ released, state}
+  # Speaks contiguous queued text before the next marker; otherwise releases
+  # leading markers in order and then speaks any text queued for a later turn.
+  defp drain_pending(data, actions), do: drain_pending(data.pending, true, actions, data)
+
+  defp drain_pending([], in_response?, actions, data) do
+    next = if in_response?, do: :between_chunks, else: :idle
+    {:next_state, next, %{data | pending: []}, actions}
   end
 
-  defp finish_chunk(%{queue: queue} = state, effects) do
-    {more, state} = speak(Enum.join(queue, " "), %{state | queue: [], speaking?: false})
-    {effects ++ more, state}
+  defp drain_pending([{:text, _} | _] = pending, in_response?, actions, data) do
+    {texts, rest} = Enum.split_while(pending, &match?({:text, _}, &1))
+    joined = Enum.map_join(texts, " ", fn {:text, t} -> t end)
+
+    {:keep_state, %{data | pending: rest},
+     actions ++ speak_actions(joined, not in_response?, data)}
   end
 
-  defp release(held, state) do
-    Enum.reduce(held, {[], state}, fn
-      %Frames.LLMResponseEnd{} = frame, {effects, state} ->
-        {effects ++ stopped(state) ++ [{:push, frame, :downstream}], %{state | started?: false}}
-
-      frame, {effects, state} ->
-        {effects ++ [{:push, frame, :downstream}], state}
-    end)
+  defp drain_pending([{:marker, frame} | rest], in_response?, actions, data) do
+    stopped = if in_response?, do: [{:push, %Frames.TTSStopped{}, :downstream}], else: []
+    drain_pending(rest, false, actions ++ stopped ++ [{:push, frame, :downstream}], data)
   end
-
-  defp stopped(%{started?: true}), do: [{:push, %Frames.TTSStopped{}, :downstream}]
-  defp stopped(_state), do: []
 end

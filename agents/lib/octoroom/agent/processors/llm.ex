@@ -2,6 +2,10 @@ defmodule Octoroom.Agent.Processors.LLM do
   @moduledoc """
   Streams the LLM's reply for each `LLMContext`.
 
+  Implemented as an `Octoroom.Agent.Processor.StateMachine` with states
+  `:idle`, `:speculating`, and `{:streaming, task_key}` (where `task_key` is
+  `:reply` or a promoted `:preemptive`).
+
   Pushes `LLMResponseStart`, `LLMText` as text arrives, then `ToolCalls` if
   the model called tools, then `LLMResponseEnd`. Text after the first tool
   call isn't spoken: what came before it is the preamble ("let me check").
@@ -16,12 +20,11 @@ defmodule Octoroom.Agent.Processors.LLM do
   providers' `on_event` callback does).
   """
 
-  use Octoroom.Agent.Processor
+  use Octoroom.Agent.Processor.StateMachine
 
   require Logger
 
   alias Octoroom.Agent.Cascaded.LLM
-  alias Octoroom.Agent.Frames
 
   @impl true
   def init(opts, ctx) do
@@ -34,7 +37,7 @@ defmodule Octoroom.Agent.Processors.LLM do
         warm_connection(provider)
       end
 
-      {:ok,
+      {:ok, :idle,
        %{
          provider: provider,
          model: Map.get(opts, :model),
@@ -84,19 +87,23 @@ defmodule Octoroom.Agent.Processors.LLM do
   defp wrap(emit), do: fn event -> emit.({:llm_event, event}) end
 
   @impl true
-  def handle_frame(
+  # Never clobber an active reply with a late speculative request.
+  def handle_event(%Frames.PreemptiveLLMContext{}, {:streaming, _key}, _data),
+    do: :keep_state_and_data
+
+  def handle_event(
         %Frames.PreemptiveLLMContext{messages: messages, tools: tools},
-        :downstream,
-        state
+        _idle_or_speculating,
+        data
       ) do
-    request = state.request
+    request = data.request
     tools = tools || []
-    opts = [input: messages, tools: tools, stream: state.stream?]
+    opts = [input: messages, tools: tools, stream: data.stream?]
 
     meta = %{
-      provider: state.provider,
-      model: state.model,
-      stream: state.stream?,
+      provider: data.provider,
+      model: data.model,
+      stream: data.stream?,
       preemptive: true,
       turn_id: nil,
       message_count: length(messages),
@@ -106,100 +113,103 @@ defmodule Octoroom.Agent.Processors.LLM do
     preemptive = %{
       key: preemptive_key(messages, tools),
       events: [],
-      done: nil,
-      promoted?: false
+      done: nil
     }
 
-    {[{:async, :preemptive, fn emit -> request.(opts, wrap(emit)) end, meta}],
-     %{state | preemptive: preemptive}}
+    {:next_state, :speculating, %{data | preemptive: preemptive},
+     [{:async, :preemptive, fn emit -> request.(opts, wrap(emit)) end, meta}]}
   end
 
-  def handle_frame(%Frames.LLMContext{messages: messages, tools: tools}, :downstream, state) do
+  def handle_event(%Frames.LLMContext{messages: messages, tools: tools}, state, data) do
     tools = tools || []
 
-    if preemptive_match?(state.preemptive, messages, tools) do
-      promote_preemptive(state)
+    if state == :speculating and preemptive_match?(data.preemptive, messages, tools) do
+      promote_preemptive(data)
     else
-      cancel = if state.preemptive, do: [{:cancel, :preemptive}], else: []
-      request = state.request
-      opts = [input: messages, tools: tools, stream: state.stream?]
+      cancel = if state == :speculating, do: [{:cancel, :preemptive}], else: []
+      request = data.request
+      opts = [input: messages, tools: tools, stream: data.stream?]
 
       meta = %{
-        provider: state.provider,
-        model: state.model,
-        stream: state.stream?,
+        provider: data.provider,
+        model: data.model,
+        stream: data.stream?,
         message_count: length(messages),
         tool_count: length(tools)
       }
 
-      {cancel ++
+      {:next_state, {:streaming, :reply},
+       %{data | tool_call_seen?: false, spoke?: false, preemptive: nil},
+       cancel ++
          [
            {:push, %Frames.LLMResponseStart{}, :downstream},
            {:async, :reply, fn emit -> request.(opts, wrap(emit)) end, meta}
-         ], %{state | tool_call_seen?: false, spoke?: false, preemptive: nil}}
+         ]}
     end
   end
 
-  def handle_frame(
-        %Frames.UserStartedSpeaking{} = frame,
-        :downstream,
-        %{preemptive: %{promoted?: false}} = state
-      ) do
-    {[{:cancel, :preemptive}, {:push, frame, :downstream}], %{state | preemptive: nil}}
+  def handle_event(%Frames.UserStartedSpeaking{} = frame, :speculating, data) do
+    {:next_state, :idle, %{data | preemptive: nil},
+     [{:cancel, :preemptive}, {:push, frame, :downstream}]}
   end
 
-  def handle_frame(%Frames.Interruption{}, _direction, state),
-    do: {[], %{state | tool_call_seen?: false, spoke?: false, preemptive: nil}}
+  def handle_event(%Frames.Interruption{}, _state, data),
+    do: {:next_state, :idle, reset_turn(data)}
 
-  def handle_frame(frame, direction, state), do: {[{:push, frame, direction}], state}
+  # Speculative task events while still unpromoted.
+  def handle_event(
+        {:async, :preemptive, {:llm_event, event}},
+        :speculating,
+        %{preemptive: p} = data
+      ),
+      do: {:keep_state, %{data | preemptive: %{p | events: [event | p.events]}}}
 
-  @impl true
-  def handle_async(:preemptive, message, %{preemptive: %{promoted?: true}} = state) do
-    {effects, state} = handle_async(:reply, message, state)
+  def handle_event(
+        {:async, :preemptive, {:done, {:ok, _} = result}},
+        :speculating,
+        %{preemptive: p} = data
+      ),
+      do: {:keep_state, %{data | preemptive: %{p | done: {:done, result}}}}
 
-    state =
-      case message do
-        {:done, _} -> %{state | preemptive: nil}
-        {:failed, _} -> %{state | preemptive: nil}
-        _ -> state
-      end
+  def handle_event({:async, :preemptive, {status, _reason}}, :speculating, data)
+      when status in [:done, :failed],
+      do: {:next_state, :idle, %{data | preemptive: nil}}
 
-    {effects, state}
+  # Active reply events (either `:reply` or a promoted `:preemptive`).
+  def handle_event({:async, key, {:llm_event, event}}, {:streaming, key}, data) do
+    {actions, data} = apply_llm_event(event, data)
+    {:keep_state, data, actions}
   end
 
-  def handle_async(
-        :preemptive,
-        {:llm_event, event},
-        %{preemptive: %{promoted?: false} = p} = state
-      ) do
-    {[], %{state | preemptive: %{p | events: [event | p.events]}}}
+  def handle_event({:async, key, {:done, {:ok, response}}}, {:streaming, key}, data) do
+    actions = finish_response(response, data)
+    {:next_state, :idle, reset_turn(data), actions}
   end
 
-  def handle_async(
-        :preemptive,
-        {:done, {:ok, _} = result},
-        %{preemptive: %{promoted?: false} = p} = state
-      ) do
-    {[], %{state | preemptive: %{p | done: {:done, result}}}}
-  end
-
-  def handle_async(:preemptive, {status, _reason}, %{preemptive: %{promoted?: false}} = state)
+  def handle_event({:async, key, {status, reason}}, {:streaming, key}, data)
       when status in [:done, :failed] do
-    {[], %{state | preemptive: nil}}
+    Logger.warning("LLM request failed: #{inspect(reason)}")
+
+    {:next_state, :idle, reset_turn(data),
+     [
+       {:notify, {:status, "Voice issue"}},
+       {:error, reason, false},
+       {:push, %Frames.LLMResponseEnd{}, :downstream}
+     ]}
   end
 
-  def handle_async(:reply, {:llm_event, {:text_delta, text}}, %{tool_call_seen?: false} = state)
-      when is_binary(text) and text != "",
-      do: {[{:push, %Frames.LLMText{text: text}, :downstream}], %{state | spoke?: true}}
+  defp apply_llm_event({:text_delta, text}, %{tool_call_seen?: false} = data)
+       when is_binary(text) and text != "",
+       do: {[{:push, %Frames.LLMText{text: text}, :downstream}], %{data | spoke?: true}}
 
-  def handle_async(:reply, {:llm_event, {:tool_call_delta, _call}}, state),
-    do: {[], %{state | tool_call_seen?: true}}
+  defp apply_llm_event({:tool_call_delta, _call}, data),
+    do: {[], %{data | tool_call_seen?: true}}
 
-  def handle_async(:reply, {:llm_event, _other}, state), do: {[], state}
+  defp apply_llm_event(_other, data), do: {[], data}
 
-  def handle_async(:reply, {:done, {:ok, response}}, state) do
+  defp finish_response(response, data) do
     text =
-      if state.stream? or Map.get(response, :text, "") in [nil, ""],
+      if data.stream? or Map.get(response, :text, "") in [nil, ""],
         do: [],
         else: [{:push, %Frames.LLMText{text: response.text}, :downstream}]
 
@@ -212,53 +222,43 @@ defmodule Octoroom.Agent.Processors.LLM do
           frame = %Frames.ToolCalls{
             calls: calls,
             continuation: Map.get(response, :continuation, []),
-            provider: state.provider,
-            spoke?: state.spoke? or text != []
+            provider: data.provider,
+            spoke?: data.spoke? or text != []
           }
 
           [{:push, frame, :downstream}]
       end
 
-    {text ++ calls ++ [{:push, %Frames.LLMResponseEnd{}, :downstream}], state}
+    text ++ calls ++ [{:push, %Frames.LLMResponseEnd{}, :downstream}]
   end
 
-  def handle_async(:reply, {status, reason}, state) when status in [:done, :failed] do
-    Logger.warning("LLM request failed: #{inspect(reason)}")
+  defp promote_preemptive(%{preemptive: p} = data) do
+    data = %{data | tool_call_seen?: false, spoke?: false, preemptive: nil}
 
-    {[
-       {:notify, {:status, "Voice issue"}},
-       {:error, reason, false},
-       {:push, %Frames.LLMResponseEnd{}, :downstream}
-     ], state}
-  end
-
-  def handle_async(_key, _message, state), do: {[], state}
-
-  defp promote_preemptive(%{preemptive: p} = state) do
-    state = %{state | tool_call_seen?: false, spoke?: false}
-
-    {event_effects, state} =
+    {event_actions, data} =
       p.events
       |> Enum.reverse()
-      |> Enum.reduce({[], state}, fn event, {acc, st} ->
-        {more, st} = handle_async(:reply, {:llm_event, event}, st)
-        {acc ++ more, st}
+      |> Enum.reduce({[], data}, fn event, {acc, d} ->
+        {more, d} = apply_llm_event(event, d)
+        {acc ++ more, d}
       end)
 
     case p.done do
       nil ->
-        {[{:push, %Frames.LLMResponseStart{}, :downstream} | event_effects],
-         %{state | preemptive: %{p | promoted?: true, events: []}}}
+        {:next_state, {:streaming, :preemptive}, data,
+         [{:push, %Frames.LLMResponseStart{}, :downstream} | event_actions]}
 
-      done_msg ->
-        {done_effects, state} = handle_async(:reply, done_msg, state)
+      {:done, {:ok, response}} ->
+        done_actions = finish_response(response, data)
 
-        {[{:push, %Frames.LLMResponseStart{}, :downstream} | event_effects ++ done_effects],
-         %{state | preemptive: nil}}
+        {:next_state, :idle, reset_turn(data),
+         [{:push, %Frames.LLMResponseStart{}, :downstream} | event_actions ++ done_actions]}
     end
   end
 
-  defp preemptive_match?(%{promoted?: false, key: key}, messages, tools),
+  defp reset_turn(data), do: %{data | tool_call_seen?: false, spoke?: false, preemptive: nil}
+
+  defp preemptive_match?(%{key: key}, messages, tools),
     do: key == preemptive_key(messages, tools)
 
   defp preemptive_match?(_preemptive, _messages, _tools), do: false

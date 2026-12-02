@@ -347,5 +347,52 @@ defmodule Octoroom.Agent.NuanceLiveTest do
       assert {:notify, {"assistant", "error", %{fatal: true, message: "No credits"}, "alice"}} =
                Enum.find(sub_actions, &match?({:notify, {"assistant", "error", _, "alice"}}, &1))
     end
+
+    test "output_audio_done after external interruption does not emit a duplicate AssistantMessage" do
+      test_pid = self()
+      {nil, spec} = Spec.nuance_live(persona: "sam", send: &send(test_pid, {:sent, &1}))
+      {:ok, core} = Core.new(spec, %{owner: test_pid, runner: test_pid})
+
+      {_cmds, core} =
+        Core.info(core, :broadcast, {:nuance_live_socket, {:session_started, %{}}})
+
+      {_cmds, core} =
+        Core.info(
+          core,
+          :broadcast,
+          {:nuance_live_socket, {:audio, <<1, 0, 2, 0>>, sample_rate: 24_000}}
+        )
+
+      {_cmds, core} = Core.push(core, %Frames.Interruption{})
+
+      # Trailing audio is dropped and output_audio_done settles back to idle without emitting a message.
+      {cmds, core} =
+        Core.info(
+          core,
+          :broadcast,
+          {:nuance_live_socket, {:audio, <<9, 9>>, sample_rate: 24_000}}
+        )
+
+      assert cmds == []
+
+      {cmds, core} =
+        Core.info(
+          core,
+          :broadcast,
+          {:nuance_live_socket, {:output_audio_done, "interrupted", %{}}}
+        )
+
+      assert cmds == []
+
+      # Subsequent reply plays normally.
+      {cmds, _core} =
+        Core.info(
+          core,
+          :broadcast,
+          {:nuance_live_socket, {:audio, <<3, 0, 4, 0>>, sample_rate: 24_000}}
+        )
+
+      assert [{:output, %Frames.OutputAudio{audio: <<3, 0, 4, 0>>, sample_rate: 24_000}}] = cmds
+    end
   end
 end

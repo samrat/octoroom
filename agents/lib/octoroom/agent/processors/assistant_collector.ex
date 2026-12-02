@@ -7,6 +7,10 @@ defmodule Octoroom.Agent.Processors.AssistantCollector do
   spoken preamble such as "let me check", or the tools stage's progress
   message) joins the final reply.
 
+  Implemented as an `Octoroom.Agent.Processor.StateMachine` with states
+  `:idle`, `:collecting`, `:tool_round`, `:playing_held`, and
+  `:awaiting_flush`.
+
   ## What was said
 
   The LLM's text arrives long before its audio has played, so the reply's
@@ -35,13 +39,11 @@ defmodule Octoroom.Agent.Processors.AssistantCollector do
   `:playout_margin_ms` (100, added to the expected end of playback).
   """
 
-  use Octoroom.Agent.Processor
-
-  alias Octoroom.Agent.Frames
+  use Octoroom.Agent.Processor.StateMachine
 
   @impl true
   def init(opts, _ctx) do
-    {:ok,
+    {:ok, :idle,
      %{
        voice: Keyword.get(opts, :voice, true),
        flush_timeout_ms: Keyword.get(opts, :flush_timeout_ms, 1_000),
@@ -49,10 +51,6 @@ defmodule Octoroom.Agent.Processors.AssistantCollector do
        clock: Keyword.get(opts, :clock, fn -> System.monotonic_time(:millisecond) end),
        # The reply's text as the LLM wrote it.
        text: "",
-       tool_round?: false,
-       # Between the reply's first `LLMResponseStart` and its last
-       # `LLMResponseEnd`.
-       active?: false,
        # The ledger: `{text, ms}` per TTS chunk, newest first.
        chunks: [],
        audio_ms: 0.0,
@@ -66,117 +64,146 @@ defmodule Octoroom.Agent.Processors.AssistantCollector do
   end
 
   @impl true
+  def state_enter(:playing_held, _new, data),
+    do: {:keep_state, %{data | held: nil}, [{:cancel_timer, :played}]}
+
+  def state_enter(:awaiting_flush, _new, data),
+    do: {:keep_state, %{data | cut: nil}, [{:cancel_timer, :flush_timeout}]}
+
+  def state_enter(_old, _new, _data), do: :keep_state_and_data
+
+  @impl true
   # A round after tool calls continues the reply, separated by a space.
-  def handle_frame(%Frames.LLMResponseStart{} = frame, :downstream, state) do
-    # A new reply while the last one still plays, without an interruption:
-    # the last one goes first.
-    {effects, state} = release_held(state)
-    text = if state.text == "", do: "", else: String.trim_trailing(state.text) <> " "
-
-    {effects ++ [{:push, frame, :downstream}],
-     %{state | text: text, active?: true, tool_round?: false}}
+  def handle_event(%Frames.LLMResponseStart{} = frame, :tool_round, data) do
+    text = if data.text == "", do: "", else: String.trim_trailing(data.text) <> " "
+    {:next_state, :collecting, %{data | text: text}, [{:push, frame, :downstream}]}
   end
 
-  def handle_frame(%Frames.LLMText{text: text} = frame, :downstream, state) do
+  # A new reply while the last one still plays, without an interruption:
+  # the last one goes first.
+  def handle_event(%Frames.LLMResponseStart{} = frame, :playing_held, data) do
+    effects = [message(data.held, false), {:push, frame, :downstream}]
+    {:next_state, :collecting, reset_ledger(%{data | text: ""}), effects}
+  end
+
+  # A new reply before an interrupted reply's AudioFlushed arrived: settle the
+  # cut reply first so Context's pending slot stays aligned.
+  def handle_event(%Frames.LLMResponseStart{} = frame, :awaiting_flush, %{cut: cut} = data) do
+    effects = [cut_message(cut, cut.audio_ms), {:push, frame, :downstream}]
+    {:next_state, :collecting, reset_ledger(%{data | text: ""}), effects}
+  end
+
+  def handle_event(%Frames.LLMResponseStart{} = frame, _state, data) do
+    text = if data.text == "", do: "", else: String.trim_trailing(data.text) <> " "
+    {:next_state, :collecting, %{data | text: text}, [{:push, frame, :downstream}]}
+  end
+
+  def handle_event(%Frames.LLMText{text: text} = frame, state, data)
+      when state in [:collecting, :tool_round] do
     # Progress speech arrives as " message" between rounds.
-    text = if state.text == "", do: String.trim_leading(text), else: text
-    {[{:push, frame, :downstream}], %{state | text: state.text <> text}}
+    text = if data.text == "", do: String.trim_leading(text), else: text
+    {:keep_state, %{data | text: data.text <> text}, [{:push, frame, :downstream}]}
   end
 
-  def handle_frame(%Frames.TTSText{text: text} = frame, :downstream, state),
-    do: {[{:push, frame, :downstream}], %{state | chunks: [{text, 0.0} | state.chunks]}}
+  def handle_event(%Frames.TTSText{text: text} = frame, state, data)
+      when state in [:collecting, :tool_round] do
+    {:keep_state, %{data | chunks: [{text, 0.0} | data.chunks]}, [{:push, frame, :downstream}]}
+  end
 
-  def handle_frame(
+  def handle_event(
         %Frames.OutputAudio{audio: audio, sample_rate: rate} = frame,
-        :downstream,
-        state
-      ) do
+        state,
+        data
+      )
+      when state in [:collecting, :tool_round] do
     ms = byte_size(audio) * 1_000 / (rate * 2)
 
     chunks =
-      case state.chunks do
+      case data.chunks do
         [{text, chunk_ms} | rest] -> [{text, chunk_ms + ms} | rest]
         [] -> [{"", ms}]
       end
 
     # The output plays queued audio back to back, and starts again when
     # audio arrives after it ran dry.
-    now = state.clock.()
-    play_end = max(now, state.play_end || now) + ms
+    now = data.clock.()
+    play_end = max(now, data.play_end || now) + ms
 
-    {[{:push, frame, :downstream}],
-     %{state | chunks: chunks, audio_ms: state.audio_ms + ms, play_end: play_end}}
+    {:keep_state, %{data | chunks: chunks, audio_ms: data.audio_ms + ms, play_end: play_end},
+     [{:push, frame, :downstream}]}
   end
 
-  def handle_frame(%Frames.ToolCalls{} = frame, :downstream, state),
-    do: {[{:push, frame, :downstream}], %{state | tool_round?: true}}
+  def handle_event(%Frames.ToolCalls{} = frame, :collecting, data),
+    do: {:next_state, :tool_round, data, [{:push, frame, :downstream}]}
 
-  def handle_frame(%Frames.LLMResponseEnd{} = frame, :downstream, %{tool_round?: true} = state),
-    do: {[{:push, frame, :downstream}], state}
+  def handle_event(%Frames.LLMResponseEnd{} = frame, :tool_round, data),
+    do: {:keep_state, data, [{:push, frame, :downstream}]}
 
-  def handle_frame(%Frames.LLMResponseEnd{} = frame, :downstream, state) do
-    text = String.trim(state.text)
-    state = %{state | text: "", active?: false}
+  def handle_event(%Frames.LLMResponseEnd{} = frame, :collecting, data) do
+    text = String.trim(data.text)
+    data = %{data | text: ""}
 
-    if state.voice and state.audio_ms > 0 do
-      wait = max(0, round(state.play_end - state.clock.())) + state.playout_margin_ms
+    if data.voice and data.audio_ms > 0 do
+      wait = max(0, round(data.play_end - data.clock.())) + data.playout_margin_ms
       draft = {:push, %Frames.AssistantDraft{text: text}, :upstream}
-      {[{:push, frame, :downstream}, draft, {:timer, :played, wait}], %{state | held: text}}
+
+      {:next_state, :playing_held, %{data | held: text},
+       [{:push, frame, :downstream}, draft, {:timer, :played, wait}]}
     else
-      {[{:push, frame, :downstream}, message(text, false)], reset_ledger(state)}
+      {:next_state, :idle, reset_ledger(data),
+       [{:push, frame, :downstream}, message(text, false)]}
     end
   end
 
-  def handle_frame(%Frames.Interruption{}, _direction, state)
-      when state.active? or state.held != nil do
-    full = if state.held, do: state.held, else: String.trim(state.text)
-
-    state = %{
-      state
-      | text: "",
-        active?: false,
-        tool_round?: false,
-        held: nil
-    }
+  def handle_event(%Frames.Interruption{}, state, data)
+      when state in [:collecting, :tool_round, :playing_held] do
+    full = if state == :playing_held, do: data.held, else: String.trim(data.text)
+    data = %{data | text: ""}
 
     cond do
-      not state.voice ->
-        {[message(full, true)], reset_ledger(state)}
+      not data.voice ->
+        {:next_state, :idle, reset_ledger(data), [message(full, true)]}
 
-      state.audio_ms == 0 ->
-        {[{:cancel_timer, :played}, message("", true)], reset_ledger(state)}
+      data.audio_ms == 0 ->
+        {:next_state, :idle, reset_ledger(data), [message("", true)]}
 
       true ->
-        cut = %{full: full, chunks: Enum.reverse(state.chunks), audio_ms: state.audio_ms}
+        cut = %{full: full, chunks: Enum.reverse(data.chunks), audio_ms: data.audio_ms}
 
-        {[{:cancel_timer, :played}, {:timer, :flush_timeout, state.flush_timeout_ms}],
-         %{reset_ledger(state) | cut: cut}}
+        {:next_state, :awaiting_flush, %{reset_ledger(data) | cut: cut},
+         [{:timer, :flush_timeout, data.flush_timeout_ms}]}
     end
   end
 
-  def handle_frame(%Frames.Interruption{}, _direction, state), do: {[], state}
+  def handle_event(%Frames.Interruption{}, _state, _data), do: :keep_state_and_data
+  def handle_event({:upstream, %Frames.Interruption{}}, _state, _data), do: :keep_state_and_data
 
-  def handle_frame(
+  def handle_event(
         %Frames.AudioFlushed{dropped_ms: dropped} = frame,
-        direction,
-        %{cut: %{}} = state
+        :awaiting_flush,
+        %{cut: cut} = data
       ) do
-    played = state.cut.audio_ms - (dropped || 0)
+    played = cut.audio_ms - (dropped || 0)
 
-    {[{:cancel_timer, :flush_timeout}, cut_message(state.cut, played), {:push, frame, direction}],
-     %{state | cut: nil}}
+    {:next_state, :idle, data, [cut_message(cut, played), {:push, frame, :downstream}]}
   end
 
-  def handle_frame(frame, direction, state), do: {[{:push, frame, direction}], state}
+  def handle_event(
+        {:upstream, %Frames.AudioFlushed{dropped_ms: dropped} = frame},
+        :awaiting_flush,
+        %{cut: cut} = data
+      ) do
+    played = cut.audio_ms - (dropped || 0)
 
-  @impl true
-  def handle_timer(:played, state), do: release_held(state)
+    {:next_state, :idle, data, [cut_message(cut, played), {:push, frame, :upstream}]}
+  end
+
+  def handle_event({:timer, :played}, :playing_held, data),
+    do: {:next_state, :idle, reset_ledger(data), [message(data.held, false)]}
 
   # No report of what played: assume everything queued was heard.
-  def handle_timer(:flush_timeout, %{cut: %{} = cut} = state),
-    do: {[cut_message(cut, cut.audio_ms)], %{state | cut: nil}}
-
-  def handle_timer(_key, state), do: {[], state}
+  def handle_event({:timer, :flush_timeout}, :awaiting_flush, %{cut: cut} = data),
+    do: {:next_state, :idle, data, [cut_message(cut, cut.audio_ms)]}
 
   @doc """
   The text of `chunks` (`{text, ms}`, oldest first) that `played_ms` of
@@ -205,12 +232,6 @@ defmodule Octoroom.Agent.Processors.AssistantCollector do
     |> Enum.join(" ")
   end
 
-  defp release_held(%{held: nil} = state), do: {[], state}
-
-  defp release_held(state) do
-    {[{:cancel_timer, :played}, message(state.held, false)], reset_ledger(%{state | held: nil})}
-  end
-
   # A cut reply that played to the end wasn't cut short after all.
   defp cut_message(cut, played_ms) do
     if played_ms >= cut.audio_ms - 1,
@@ -221,5 +242,5 @@ defmodule Octoroom.Agent.Processors.AssistantCollector do
   defp message(text, interrupted?),
     do: {:push, %Frames.AssistantMessage{text: text, interrupted?: interrupted?}, :upstream}
 
-  defp reset_ledger(state), do: %{state | chunks: [], audio_ms: 0.0, play_end: nil}
+  defp reset_ledger(data), do: %{data | chunks: [], audio_ms: 0.0, play_end: nil}
 end

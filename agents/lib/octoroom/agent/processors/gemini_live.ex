@@ -6,6 +6,10 @@ defmodule Octoroom.Agent.Processors.GeminiLive do
   When its reply is done generating, it pushes an `AssistantMessage`, though
   the audio may play for a while yet.
 
+  Implemented as an `Octoroom.Agent.Processor.StateMachine` with states
+  `:connecting`, `{:ready, :idle}`, `{:ready, :generating}`,
+  `{:ready, :discarding}`, and `{:ready, :self_interrupting}`.
+
   Turns from the agent come in as text: a `Transcription` (typed by a
   participant, sent as `[speaker] text`), a `Prompt` (from the app), and
   `LLMText` (`Octoroom.Agent.say/3`, which asks the model to say it word for
@@ -40,12 +44,11 @@ defmodule Octoroom.Agent.Processors.GeminiLive do
   feed its events with `{:gemini_live_socket, event}` messages.
   """
 
-  use Octoroom.Agent.Processor
+  use Octoroom.Agent.Processor.StateMachine
 
   require Logger
 
   alias Octoroom.Agent.ConversationEvents
-  alias Octoroom.Agent.Frames
   alias Octoroom.Agent.GeminiLive.{Protocol, WebSocket}
   alias Octoroom.Agent.Restore
   alias Octoroom.Agent.ToolAdapters.Gemini, as: GeminiTools
@@ -107,7 +110,7 @@ defmodule Octoroom.Agent.Processors.GeminiLive do
         )
       )
 
-    state = %{
+    data = %{
       send: Keyword.get(opts, :send),
       model: model,
       voice: voice,
@@ -123,14 +126,7 @@ defmodule Octoroom.Agent.Processors.GeminiLive do
       initial_prompt: Keyword.get(opts, :initial_prompt, Map.get(ctx, :initial_prompt)),
       initial_say: Keyword.get(opts, :initial_say, Map.get(ctx, :initial_say)),
       started?: false,
-      setup_complete?: false,
       sent_initial?: false,
-      # The model is generating a reply, and whether to drop the rest of it
-      # (interrupted here, not by the model).
-      generating?: false,
-      discard?: false,
-      # Set while this stage's own `Interruption` goes round.
-      interrupting?: false,
       # Someone's turn is being transcribed: `:user_speaking` went out.
       hearing?: false,
       model_text: "",
@@ -148,7 +144,7 @@ defmodule Octoroom.Agent.Processors.GeminiLive do
     }
 
     case ctx do
-      %{runner: runner} when is_pid(runner) and is_nil(state.send) ->
+      %{runner: runner} when is_pid(runner) and is_nil(data.send) ->
         with {:ok, api_key} <- api_key(opts),
              {:ok, socket} <-
                WebSocket.start_link(
@@ -158,14 +154,14 @@ defmodule Octoroom.Agent.Processors.GeminiLive do
                  setup: if(handle, do: setup, else: fallback_setup),
                  fallback_setup: fallback_setup
                ) do
-          {:ok, %{state | socket: socket}}
+          {:ok, :connecting, %{data | socket: socket}}
         end
 
       _test ->
         # What it would connect with, for tests that pass `send:`.
         connect = [handle: handle, fallback_setup: fallback_setup]
-        send_gemini(state, {:connect, connect})
-        {:ok, state}
+        send_gemini(data, {:connect, connect})
+        {:ok, :connecting, data}
     end
   end
 
@@ -179,21 +175,33 @@ defmodule Octoroom.Agent.Processors.GeminiLive do
       else: {:error, {:missing_env, "GOOGLE_API_KEY"}}
   end
 
+  @impl true
+  def state_enter({:ready, _}, :connecting, data) do
+    {:keep_state, %{data | hearing?: false, audio_end_timer?: false},
+     [
+       {:cancel_timer, :initial_say},
+       {:cancel_timer, :initial_prompt},
+       {:cancel_timer, :audio_end}
+     ]}
+  end
+
+  def state_enter(_old, _new, _data), do: :keep_state_and_data
+
   # -- Frames from the agent --
 
   @impl true
-  def handle_frame(%Frames.InputAudio{audio: audio}, :downstream, state) do
-    if state.setup_complete?, do: send_gemini(state, {:audio, audio})
-    state = %{state | last_audio_at: now()}
+  def handle_event(%Frames.InputAudio{audio: audio}, state, data) do
+    if ready?(state), do: send_gemini(data, {:audio, audio})
+    data = %{data | last_audio_at: now()}
 
-    if state.audio_end_timer?,
-      do: {[], state},
-      else: {[{:timer, :audio_end, @audio_end_ms}], %{state | audio_end_timer?: true}}
+    if data.audio_end_timer?,
+      do: {:keep_state, data},
+      else: {:keep_state, %{data | audio_end_timer?: true}, [{:timer, :audio_end, @audio_end_ms}]}
   end
 
-  def handle_frame(%Frames.InputImage{image: image, source: source} = frame, :downstream, state)
+  def handle_event(%Frames.InputImage{image: image, source: source} = frame, state, data)
       when is_binary(image) do
-    ts = state.clock.()
+    ts = data.clock.()
 
     entry = %{
       at: ts,
@@ -202,53 +210,53 @@ defmodule Octoroom.Agent.Processors.GeminiLive do
     }
 
     video_sources =
-      state.video_sources
+      data.video_sources
       |> Map.put(source, entry)
-      |> Map.filter(fn {_k, v} -> ts - v.at <= state.video_ttl_ms end)
+      |> Map.filter(fn {_k, v} -> ts - v.at <= data.video_ttl_ms end)
 
-    state = %{state | video_sources: video_sources}
-    preferred = preferred_video_source(video_sources, state.active_speaker_id)
+    data = %{data | video_sources: video_sources}
+    preferred = preferred_video_source(video_sources, data.active_speaker_id)
 
     can_send? =
       preferred == source and
-        state.setup_complete? and
-        (state.last_video_sent_at == nil or
-           ts - state.last_video_sent_at >= state.min_video_interval_ms)
+        ready?(state) and
+        (data.last_video_sent_at == nil or
+           ts - data.last_video_sent_at >= data.min_video_interval_ms)
 
     if can_send? do
-      send_gemini(state, {:video, image, mime_type: frame.mime_type || "image/jpeg"})
-      {[], %{state | last_video_sent_at: ts}}
+      send_gemini(data, {:video, image, mime_type: frame.mime_type || "image/jpeg"})
+      {:keep_state, %{data | last_video_sent_at: ts}}
     else
-      {[], state}
+      {:keep_state, data}
     end
   end
 
-  def handle_frame(%Frames.VideoInactive{source: source}, :downstream, state) do
-    {[], %{state | video_sources: Map.delete(state.video_sources, source)}}
+  def handle_event(%Frames.VideoInactive{source: source}, _state, data),
+    do: {:keep_state, %{data | video_sources: Map.delete(data.video_sources, source)}}
+
+  def handle_event(%Frames.Start{} = frame, state, data) do
+    data = %{data | started?: true}
+    {:keep_state, data, [{:push, frame, :downstream} | initial_timer(state, data)]}
   end
 
-  def handle_frame(%Frames.Start{} = frame, :downstream, state) do
-    state = %{state | started?: true}
-    {[{:push, frame, :downstream} | initial_timer(state)], state}
+  # Our own pushed Interruption looped back: clear self-interrupting phase.
+  def handle_event(%Frames.Interruption{} = frame, {:ready, :self_interrupting}, data),
+    do: {:next_state, {:ready, :idle}, data, [{:push, frame, :downstream}]}
+
+  # External interruption while generating: commit once and discard trailing output.
+  def handle_event(%Frames.Interruption{} = frame, {:ready, :generating}, data) do
+    data = data |> emit_response_stop(:interrupted) |> commit_assistant(:interrupted)
+    {:next_state, {:ready, :discarding}, data, [{:push, frame, :downstream}]}
   end
 
-  def handle_frame(%Frames.Interruption{} = frame, :downstream, %{interrupting?: true} = state),
-    do: {[{:push, frame, :downstream}], %{state | interrupting?: false}}
-
-  def handle_frame(%Frames.Interruption{} = frame, :downstream, state) do
-    state =
-      if state.generating?,
-        do: state |> emit_response_stop(:interrupted) |> commit_assistant(:interrupted),
-        else: state
-
-    {[{:push, frame, :downstream}], %{state | discard?: state.generating?}}
-  end
+  def handle_event(%Frames.Interruption{} = frame, _state, data),
+    do: {:keep_state, data, [{:push, frame, :downstream}]}
 
   # A typed turn: who said it, for the model and for tools.
-  def handle_frame(%Frames.Transcription{text: text} = frame, :downstream, state)
+  def handle_event(%Frames.Transcription{text: text} = frame, state, data)
       when is_binary(text) do
     message = if frame.speaker, do: "[#{frame.speaker}] #{text}", else: text
-    send_gemini(state, {:text, message})
+    send_gemini(data, {:text, message})
 
     extra =
       Map.reject(%{speaker: frame.speaker, source: frame.source}, fn {_k, v} -> is_nil(v) end)
@@ -264,271 +272,276 @@ defmodule Octoroom.Agent.Processors.GeminiLive do
       typed?: true
     }
 
-    state =
-      state
+    data =
+      data
       |> Map.put(:user_turn, user_turn)
       |> ConversationEvents.commit(:user, :completed)
       |> ConversationEvents.replace(:user, text)
       |> ConversationEvents.commit(:user, :completed, extra)
 
-    {[], state}
+    maybe_clear_discard(state, data, [])
   end
 
-  def handle_frame(%Frames.Prompt{text: text}, :downstream, state) do
-    send_gemini(state, {:text, "[From the app, not said by anyone on the call] " <> text})
-    {[{:notify, {:status, "Thinking"}}], state}
+  def handle_event(%Frames.Prompt{text: text}, state, data) do
+    send_gemini(data, {:text, "[From the app, not said by anyone on the call] " <> text})
+    maybe_clear_discard(state, data, [{:notify, {:status, "Thinking"}}])
   end
 
-  def handle_frame(%Frames.LLMText{text: text}, :downstream, state) do
+  def handle_event(%Frames.LLMText{text: text}, state, data) do
     send_gemini(
-      state,
+      data,
       {:text, "[From the app] Say this, word for word, and nothing else: " <> inspect(text)}
     )
 
-    {[], state}
+    maybe_clear_discard(state, data, [])
   end
 
-  def handle_frame(%module{}, :downstream, state)
+  def handle_event(%module{}, _state, _data)
       when module in [Frames.LLMResponseStart, Frames.LLMResponseEnd],
-      do: {[], state}
+      do: :keep_state_and_data
 
-  def handle_frame(frame, direction, state), do: {[{:push, frame, direction}], state}
+  # -- Timers --
 
-  @impl true
-  def handle_timer(:initial_say, %{sent_initial?: false} = state) do
+  def handle_event({:timer, :initial_say}, {:ready, _}, %{sent_initial?: false} = data) do
     send_gemini(
-      state,
+      data,
       {:text,
-       "[From the app] Say this, word for word, and nothing else: " <> inspect(state.initial_say)}
+       "[From the app] Say this, word for word, and nothing else: " <> inspect(data.initial_say)}
     )
 
-    {[], %{state | sent_initial?: true}}
+    {:keep_state, %{data | sent_initial?: true}}
   end
 
-  def handle_timer(:initial_prompt, %{sent_initial?: false} = state) do
-    send_gemini(state, {:text, state.initial_prompt})
-    {[], %{state | sent_initial?: true}}
+  def handle_event({:timer, :initial_prompt}, {:ready, _}, %{sent_initial?: false} = data) do
+    send_gemini(data, {:text, data.initial_prompt})
+    {:keep_state, %{data | sent_initial?: true}}
   end
 
-  def handle_timer(:audio_end, state) do
-    case @audio_end_ms - (now() - state.last_audio_at) do
+  def handle_event({:timer, :audio_end}, state, data) do
+    case @audio_end_ms - (now() - data.last_audio_at) do
       left when left > 0 ->
-        {[{:timer, :audio_end, left}], state}
+        {:keep_state, data, [{:timer, :audio_end, left}]}
 
       _quiet ->
-        if state.setup_complete?, do: send_gemini(state, :audio_end)
-        {[], %{state | audio_end_timer?: false}}
+        if ready?(state), do: send_gemini(data, :audio_end)
+        {:keep_state, %{data | audio_end_timer?: false}}
     end
   end
 
-  def handle_timer(_key, state), do: {[], state}
-
   # -- From the model, and tool results --
 
-  @impl true
-  def handle_info({:gemini_live_socket, event}, state), do: event(event, state)
+  def handle_event({:info, {:gemini_live_socket, event}}, state, data),
+    do: event(event, state, data)
 
-  def handle_info({:octoroom_agent_speaker, speaker}, state),
-    do: {[], %{state | context: Map.put(state.context, :speaker, speaker)}}
+  def handle_event({:info, {:octoroom_agent_speaker, speaker}}, _state, data),
+    do: {:keep_state, %{data | context: Map.put(data.context, :speaker, speaker)}}
 
-  def handle_info({:octoroom_agent_active_speaker, participant_id}, state),
-    do: {[], %{state | active_speaker_id: participant_id}}
+  def handle_event({:info, {:octoroom_agent_active_speaker, participant_id}}, _state, data),
+    do: {:keep_state, %{data | active_speaker_id: participant_id}}
 
-  def handle_info({:octoroom_agent_frames, frames}, state),
-    do: {[], %{state | context: Map.put(state.context, :frames, frames)}}
+  def handle_event({:info, {:octoroom_agent_frames, frames}}, _state, data),
+    do: {:keep_state, %{data | context: Map.put(data.context, :frames, frames)}}
 
-  def handle_info({:octoroom_agent_async_tool_result, %{response: response} = result}, state) do
-    if is_pid(state.owner) do
-      send(state.owner, {:voice_pipeline, self(), {:tool_result, ToolResult.summary(result)}})
+  def handle_event(
+        {:info, {:octoroom_agent_async_tool_result, %{response: response} = result}},
+        _state,
+        data
+      ) do
+    if is_pid(data.owner) do
+      send(data.owner, {:voice_pipeline, self(), {:tool_result, ToolResult.summary(result)}})
     end
 
     response =
       %{id: result.call_id, name: result.name, response: response}
       |> Map.reject(fn {_k, v} -> is_nil(v) end)
 
-    send_gemini(state, {:tool_response, [response]})
+    send_gemini(data, {:tool_response, [response]})
     events = if result.event, do: [{:notify, {:control, result.event}}], else: []
-    {events, state}
+    {:keep_state, data, events}
   end
-
-  def handle_info(_message, state), do: {[], state}
 
   @impl true
-  def terminate(_reason, %{socket: socket}) when is_pid(socket), do: Process.exit(socket, :normal)
-  def terminate(_reason, _state), do: :ok
+  def terminate(_reason, _state, %{socket: socket}) when is_pid(socket),
+    do: Process.exit(socket, :normal)
+
+  def terminate(_reason, _state, _data), do: :ok
 
   # Saved by the agent, to resume the session if it restarts.
-  defp event({:resumption, handle}, state) do
+  defp event({:resumption, handle}, _state, data) do
     memory = %{gemini_handle: %{handle: handle, at: System.system_time(:millisecond)}}
-    if is_pid(state.owner), do: send(state.owner, {:voice_pipeline, self(), {:memory, memory}})
-    {[], state}
+    if is_pid(data.owner), do: send(data.owner, {:voice_pipeline, self(), {:memory, memory}})
+    {:keep_state, data}
   end
 
-  defp event(:resumption_failed, state) do
+  defp event(:resumption_failed, _state, data) do
     Logger.warning(
       "Gemini Live couldn't resume the session; starting a new one with the transcript"
     )
 
-    {[], state}
+    {:keep_state, data}
   end
 
-  defp event(:connected, state), do: {[], %{state | setup_complete?: false}}
+  defp event(:connected, _state, data), do: {:next_state, :connecting, data}
 
-  defp event(:setup_complete, state) do
-    dur = if state.connect_started_at, do: max(now() - state.connect_started_at, 0)
-    emit_session(state, :started, if(dur, do: %{duration_ms: dur}, else: %{}))
-    state = %{state | setup_complete?: true, connect_started_at: nil}
-    {initial_timer(state), state}
+  defp event(:setup_complete, _state, data) do
+    dur = if data.connect_started_at, do: max(now() - data.connect_started_at, 0)
+    emit_session(data, :started, if(dur, do: %{duration_ms: dur}, else: %{}))
+    data = %{data | connect_started_at: nil}
+    {:next_state, {:ready, :idle}, data, initial_timer({:ready, :idle}, data)}
   end
 
-  defp event({:audio, _pcm, _rate}, %{discard?: true} = state), do: {[], state}
+  defp event({:audio, _pcm, _rate}, {:ready, :discarding}, _data), do: :keep_state_and_data
 
-  defp event({:audio, pcm, sample_rate: rate}, state) do
+  defp event({:audio, pcm, sample_rate: rate}, _state, data) do
     ts = now()
 
-    state =
-      state
+    data =
+      data
       |> ensure_response_started(ts)
       |> record_response_audio(pcm, rate, ts)
-      |> Map.merge(%{generating?: true, hearing?: false})
+      |> Map.put(:hearing?, false)
 
     frame = %Frames.OutputAudio{audio: pcm, sample_rate: rate}
-    {[{:push, frame, :downstream}], state}
+    {:next_state, {:ready, :generating}, data, [{:push, frame, :downstream}]}
   end
 
-  defp event({:text, _text}, %{discard?: true} = state), do: {[], state}
+  defp event({:text, _text}, {:ready, :discarding}, _data), do: :keep_state_and_data
 
-  defp event({:text, text}, state) do
-    state = state |> ensure_response_started(now())
-    {[], %{state | generating?: true, model_text: state.model_text <> text}}
+  defp event({:text, text}, _state, data) do
+    data = data |> ensure_response_started(now())
+    {:next_state, {:ready, :generating}, %{data | model_text: data.model_text <> text}}
   end
 
   # Someone started a turn: the agent stops if its reply is still playing.
-  defp event({:transcription, :user, text, finished?}, state) do
-    state = state |> ConversationEvents.append(:user, text) |> track_user_turn(text, now())
+  defp event({:transcription, :user, text, finished?}, state, data) do
+    data = data |> ConversationEvents.append(:user, text) |> track_user_turn(text, now())
 
-    {notify, state} =
-      if String.trim(text) != "" and not state.hearing? and not state.generating?,
-        do: {[{:notify, :user_speaking}], %{state | hearing?: true}},
-        else: {[], state}
+    {notify, data} =
+      if String.trim(text) != "" and not data.hearing? and state != {:ready, :generating},
+        do: {[{:notify, :user_speaking}], %{data | hearing?: true}},
+        else: {[], data}
 
-    state =
+    data =
       if finished?,
-        do: %{ConversationEvents.commit(state, :user) | hearing?: false},
-        else: state
+        do: %{ConversationEvents.commit(data, :user) | hearing?: false},
+        else: data
 
-    {notify, state}
+    {:keep_state, data, notify}
   end
 
-  defp event({:transcription, :assistant, _text, _finished?}, %{discard?: true} = state),
-    do: {[], state}
+  defp event({:transcription, :assistant, _text, _finished?}, {:ready, :discarding}, _data),
+    do: :keep_state_and_data
 
-  defp event({:transcription, :assistant, text, _finished?}, state) do
+  defp event({:transcription, :assistant, text, _finished?}, _state, data) do
     # The user's turn is over once the model answers.
-    state = %{ConversationEvents.commit(state, :user) | hearing?: false}
-    {[], ConversationEvents.append(state, :assistant, text)}
+    data = %{ConversationEvents.commit(data, :user) | hearing?: false}
+    {:keep_state, ConversationEvents.append(data, :assistant, text)}
   end
 
-  defp event({:tool_call, calls}, state) do
-    ToolExecutor.run_async(calls, state.tools, state.context, reply_to: state.reply_to)
-    {[], %{state | generating?: true}}
+  defp event({:tool_call, calls}, _state, data) do
+    ToolExecutor.run_async(calls, data.tools, data.context, reply_to: data.reply_to)
+    {:next_state, {:ready, :generating}, data}
   end
 
   # The model heard someone talk over it and stopped generating.
-  defp event(:interrupted, %{discard?: true} = state),
-    do: {[], %{state | discard?: false, generating?: false, response: nil}}
+  defp event(:interrupted, {:ready, :discarding}, data),
+    do: {:next_state, {:ready, :idle}, %{data | response: nil}}
 
-  defp event(:interrupted, state) do
-    state = state |> emit_response_stop(:interrupted) |> commit_assistant(:interrupted)
+  defp event(:interrupted, _state, data) do
+    data = data |> emit_response_stop(:interrupted) |> commit_assistant(:interrupted)
 
-    {[{:push, %Frames.Interruption{}, :downstream}],
-     %{state | generating?: false, interrupting?: true}}
+    {:next_state, {:ready, :self_interrupting}, data,
+     [{:push, %Frames.Interruption{}, :downstream}]}
   end
 
-  defp event(:turn_complete, %{discard?: true} = state),
-    do: {[], %{state | discard?: false, generating?: false, response: nil}}
+  defp event(:turn_complete, {:ready, :discarding}, data),
+    do: {:next_state, {:ready, :idle}, %{data | response: nil}}
 
-  defp event(:turn_complete, state) do
-    text = assistant_text(state)
-    state = state |> emit_response_stop(:ok) |> commit_assistant(:completed)
-    state = %{state | generating?: false}
-    state = ConversationEvents.commit(state, :user)
+  defp event(:turn_complete, _state, data) do
+    text = assistant_text(data)
+    data = data |> emit_response_stop(:ok) |> commit_assistant(:completed)
+    data = ConversationEvents.commit(data, :user)
 
-    if text == "",
-      do: {[], state},
-      else: {[{:push, %Frames.AssistantMessage{text: text}, :downstream}], state}
+    actions =
+      if text == "",
+        do: [],
+        else: [{:push, %Frames.AssistantMessage{text: text}, :downstream}]
+
+    {:next_state, {:ready, :idle}, data, actions}
   end
 
-  defp event({:decode_error, reason}, state) do
+  defp event({:decode_error, reason}, _state, _data) do
     Logger.warning("Gemini Live decode error: #{inspect(reason)}")
-    {[], state}
+    :keep_state_and_data
   end
 
-  defp event({:disconnected, reason}, state) do
+  defp event({:disconnected, reason}, state, data) do
     Logger.warning("Gemini Live disconnected: #{inspect(reason)}; reconnecting")
-    emit_session(state, :disconnected, %{}, %{reason: reason})
-    state = ConversationEvents.commit(state, :user, :failed)
+    emit_session(data, :disconnected, %{}, %{reason: reason})
+    data = ConversationEvents.commit(data, :user, :failed)
 
-    state =
-      if state.generating?,
-        do: state |> emit_response_stop(:error, reason) |> commit_assistant(:failed),
-        else: state
+    data =
+      if state == {:ready, :generating},
+        do: data |> emit_response_stop(:error, reason) |> commit_assistant(:failed),
+        else: %{data | response: nil}
 
-    {[{:notify, {:status, "Reconnecting"}}],
-     %{
-       state
-       | setup_complete?: false,
-         connect_started_at: now(),
-         generating?: false,
-         discard?: false,
-         hearing?: false
-     }}
+    {:next_state, :connecting, %{data | connect_started_at: now(), hearing?: false},
+     [{:notify, {:status, "Reconnecting"}}]}
   end
 
-  defp event({:go_away, time_left}, state) do
+  defp event({:go_away, time_left}, _state, _data) do
     Logger.debug("Gemini Live closes this connection in #{inspect(time_left)}; will resume")
-    {[], state}
+    :keep_state_and_data
   end
 
-  defp event(_event, state), do: {[], state}
+  defp event(_event, _state, _data), do: :keep_state_and_data
+
+  defp ready?({:ready, _}), do: true
+  defp ready?(_), do: false
+
+  defp maybe_clear_discard({:ready, :discarding}, data, actions),
+    do: {:next_state, {:ready, :idle}, %{data | response: nil}, actions}
+
+  defp maybe_clear_discard(_state, data, actions),
+    do: {:keep_state, data, actions}
 
   # The transcript of the model's audio, or its text if it sent text instead.
-  defp assistant_text(state) do
-    case get_in(state, [:conversation_events, :pending, :assistant]) do
+  defp assistant_text(data) do
+    case get_in(data, [:conversation_events, :pending, :assistant]) do
       text when is_binary(text) and text != "" -> text
-      _ -> state.model_text
+      _ -> data.model_text
     end
   end
 
-  defp commit_assistant(state, status) do
-    text = assistant_text(state)
+  defp commit_assistant(data, status) do
+    text = assistant_text(data)
 
-    state
+    data
     |> ConversationEvents.replace(:assistant, text)
     |> ConversationEvents.commit(:assistant, status)
     |> Map.put(:model_text, "")
   end
 
-  defp initial_timer(%{sent_initial?: false, started?: true, setup_complete?: true} = s)
+  defp initial_timer({:ready, _}, %{sent_initial?: false, started?: true} = s)
        when is_binary(s.initial_say) and s.initial_say != "",
        do: [{:timer, :initial_say, @initial_prompt_delay_ms}]
 
-  defp initial_timer(%{sent_initial?: false, started?: true, setup_complete?: true} = s)
+  defp initial_timer({:ready, _}, %{sent_initial?: false, started?: true} = s)
        when is_binary(s.initial_prompt) and s.initial_prompt != "",
        do: [{:timer, :initial_prompt, @initial_prompt_delay_ms}]
 
-  defp initial_timer(_state), do: []
+  defp initial_timer(_state, _data), do: []
 
   defp now, do: System.monotonic_time(:millisecond)
 
   # -- Telemetry --
 
-  defp track_user_turn(state, text, ts) do
+  defp track_user_turn(data, text, ts) do
     if String.trim(text || "") == "" do
-      state
+      data
     else
       user_turn =
-        case state.user_turn do
+        case data.user_turn do
           %{typed?: false} = ut ->
             %{ut | last_at: ts, text: ut.text <> text}
 
@@ -536,14 +549,14 @@ defmodule Octoroom.Agent.Processors.GeminiLive do
             %{started_at: ts, last_at: ts, text: text, speaker: nil, source: nil, typed?: false}
         end
 
-      %{state | user_turn: user_turn}
+      %{data | user_turn: user_turn}
     end
   end
 
-  defp ensure_response_started(%{response: %{} = _} = state, _ts), do: state
+  defp ensure_response_started(%{response: %{} = _} = data, _ts), do: data
 
-  defp ensure_response_started(state, ts) do
-    user = state.user_turn
+  defp ensure_response_started(data, ts) do
+    user = data.user_turn
 
     response = %{
       started_at: ts,
@@ -560,15 +573,15 @@ defmodule Octoroom.Agent.Processors.GeminiLive do
     :telemetry.execute(
       [:octoroom_agent, :live, :response, :start],
       %{system_time: System.system_time(), monotonic_time: System.monotonic_time()},
-      live_meta(state, %{speaker: response.speaker, typed: response.typed?})
+      live_meta(data, %{speaker: response.speaker, typed: response.typed?})
     )
 
-    %{state | response: response, user_turn: nil}
+    %{data | response: response, user_turn: nil}
   end
 
-  defp record_response_audio(state, <<>>, _rate, _ts), do: state
+  defp record_response_audio(data, <<>>, _rate, _ts), do: data
 
-  defp record_response_audio(%{response: r} = state, pcm, rate, ts) do
+  defp record_response_audio(%{response: r} = data, pcm, rate, ts) do
     first_audio_at =
       if r.first_audio_at == nil do
         latency_ms = if r.user_last_at, do: max(ts - r.user_last_at, 0)
@@ -582,7 +595,7 @@ defmodule Octoroom.Agent.Processors.GeminiLive do
         :telemetry.execute(
           [:octoroom_agent, :live, :response, :first_audio],
           measurements,
-          live_meta(state, %{speaker: r.speaker, typed: r.typed?})
+          live_meta(data, %{speaker: r.speaker, typed: r.typed?})
         )
 
         ts
@@ -594,7 +607,7 @@ defmodule Octoroom.Agent.Processors.GeminiLive do
       if is_integer(rate) and rate > 0, do: div(byte_size(pcm) * 1_000, rate * 2), else: 0
 
     %{
-      state
+      data
       | response: %{
           r
           | first_audio_at: first_audio_at,
@@ -604,10 +617,10 @@ defmodule Octoroom.Agent.Processors.GeminiLive do
     }
   end
 
-  defp emit_response_stop(state, status, reason \\ nil)
-  defp emit_response_stop(%{response: nil} = state, _status, _reason), do: state
+  defp emit_response_stop(data, status, reason \\ nil)
+  defp emit_response_stop(%{response: nil} = data, _status, _reason), do: data
 
-  defp emit_response_stop(%{response: r} = state, status, reason) do
+  defp emit_response_stop(%{response: r} = data, status, reason) do
     ended_at = now()
     duration_ms = max(ended_at - r.started_at, 0)
     duration = System.convert_time_unit(duration_ms, :millisecond, :native)
@@ -634,36 +647,36 @@ defmodule Octoroom.Agent.Processors.GeminiLive do
         input: r.source,
         typed: r.typed?,
         user_text: if(r.user_text not in [nil, ""], do: r.user_text),
-        assistant_text: assistant_text(state)
+        assistant_text: assistant_text(data)
       }
       |> then(fn m -> if reason, do: Map.put(m, :reason, reason), else: m end)
 
     :telemetry.execute(
       [:octoroom_agent, :live, :response, :stop],
       measurements,
-      live_meta(state, extra)
+      live_meta(data, extra)
     )
 
-    %{state | response: nil}
+    %{data | response: nil}
   end
 
-  defp emit_session(state, event, measurements, extra \\ %{}) do
+  defp emit_session(data, event, measurements, extra \\ %{}) do
     :telemetry.execute(
       [:octoroom_agent, :live, :session],
       Map.merge(
         %{system_time: System.system_time(), monotonic_time: System.monotonic_time()},
         measurements
       ),
-      live_meta(state, Map.put(extra, :event, event))
+      live_meta(data, Map.put(extra, :event, event))
     )
   end
 
-  defp live_meta(state, extra) do
-    state.telemetry
+  defp live_meta(data, extra) do
+    data.telemetry
     |> Map.merge(%{
       provider: :gemini,
-      model: state.model,
-      voice: state.voice,
+      model: data.model,
+      voice: data.voice,
       transport: :websocket
     })
     |> Map.merge(extra)

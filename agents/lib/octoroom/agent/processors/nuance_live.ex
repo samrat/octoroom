@@ -3,6 +3,10 @@ defmodule Octoroom.Agent.Processors.NuanceLive do
   Nuance Live real-time audiovisual AI persona as one stage: `InputAudio` in,
   `OutputAudio` (24 kHz mono PCM16) and `OutputVideo` (encoded WebRTC RTP) out.
 
+  Implemented as an `Octoroom.Agent.Processor.StateMachine` with states
+  `:connecting`, `{:ready, :idle}`, `{:ready, :generating}`, and
+  `{:ready, :discarding}`.
+
   The persona speaks and animates in full duplex inside a Nuance LiveKit room;
   this processor bridges audio, video RTP, keyframe (PLI) requests, transcripts,
   typed messages, and function tools (`delegation: [model: "default", ...]`)
@@ -23,13 +27,12 @@ defmodule Octoroom.Agent.Processors.NuanceLive do
     * `:base_url` - API base URL (default `"https://api.nuancelabs.ai"`)
   """
 
-  use Octoroom.Agent.Processor
+  use Octoroom.Agent.Processor.StateMachine
 
   require Logger
 
   alias Octoroom.Agent.Audio.PCM16
   alias Octoroom.Agent.ConversationEvents
-  alias Octoroom.Agent.Frames
   alias Octoroom.Agent.NuanceLive.{Protocol, Session}
   alias Octoroom.Agent.Restore
   alias Octoroom.Agent.ToolExecutor
@@ -85,7 +88,7 @@ defmodule Octoroom.Agent.Processors.NuanceLive do
     responses_delegation? =
       match?(%{type: "responses"}, delegation) or match?(%{"type" => "responses"}, delegation)
 
-    state = %{
+    data = %{
       send: Keyword.get(opts, :send),
       persona: persona,
       responses_delegation?: responses_delegation?,
@@ -101,10 +104,7 @@ defmodule Octoroom.Agent.Processors.NuanceLive do
       initial_say: Keyword.get(opts, :initial_say, Map.get(ctx, :initial_say)),
       out_resample: nil,
       started?: false,
-      session_started?: false,
       sent_initial?: false,
-      generating?: false,
-      discard?: false,
       hearing?: false,
       last_user_transcript_at: nil,
       user_idle_timer?: false,
@@ -118,19 +118,19 @@ defmodule Octoroom.Agent.Processors.NuanceLive do
     }
 
     case ctx do
-      %{runner: runner} when is_pid(runner) and is_nil(state.send) ->
+      %{runner: runner} when is_pid(runner) and is_nil(data.send) ->
         with {:ok, api_key} <- api_key(opts),
              {:ok, session} <-
                Session.start_link(
                  [api_key: api_key, parent: runner, setup: setup] ++
                    Keyword.take(opts, [:base_url, :webrtc_opts])
                ) do
-          {:ok, %{state | session: session}}
+          {:ok, :connecting, %{data | session: session}}
         end
 
       _test ->
-        send_nuance(state, {:connect, [setup: setup]})
-        {:ok, state}
+        send_nuance(data, {:connect, [setup: setup]})
+        {:ok, :connecting, data}
     end
   end
 
@@ -142,61 +142,68 @@ defmodule Octoroom.Agent.Processors.NuanceLive do
       else: {:error, {:missing_env, "NUANCE_API_KEY"}}
   end
 
+  @impl true
+  def state_enter(_old, :connecting, data) do
+    {:keep_state,
+     %{
+       data
+       | hearing?: false,
+         user_idle_timer?: false,
+         pending_tool_calls: MapSet.new(),
+         completed_tool_outputs: [],
+         step_completed?: false
+     }, [{:cancel_timer, :user_idle}]}
+  end
+
+  def state_enter(_old, _new, _data), do: :keep_state_and_data
+
   # -- Frames from the agent --
 
   @impl true
-  def handle_frame(%Frames.InputAudio{audio: audio, sample_rate: rate}, :downstream, state) do
-    if state.session_started? or state.session != nil do
-      send_nuance(state, {:audio, audio, sample_rate: rate})
+  def handle_event(%Frames.InputAudio{audio: audio, sample_rate: rate}, state, data) do
+    if ready?(state) or data.session != nil do
+      send_nuance(data, {:audio, audio, sample_rate: rate})
     end
 
-    {[], state}
+    {:keep_state, data}
   end
 
-  def handle_frame(
+  def handle_event(
         %Frames.InputVideo{packet: %ExRTP.Packet{} = packet, source: source, codec: codec},
-        :downstream,
-        state
+        state,
+        data
       ) do
-    if state.session_started? or state.session != nil do
-      send_nuance(state, {:video, packet, codec})
+    if ready?(state) or data.session != nil do
+      send_nuance(data, {:video, packet, codec})
     end
 
-    {[], %{state | last_video_input: source || state.last_video_input}}
+    {:keep_state, %{data | last_video_input: source || data.last_video_input}}
   end
 
-  def handle_frame(%Frames.Start{} = frame, :downstream, state) do
-    state = %{state | started?: true}
-    {[{:push, frame, :downstream}], maybe_send_initial(state)}
+  def handle_event(%Frames.Start{} = frame, state, data) do
+    data = %{data | started?: true}
+    {:keep_state, maybe_send_initial(state, data), [{:push, frame, :downstream}]}
   end
 
-  def handle_frame(%Frames.Interruption{} = frame, :downstream, state) do
-    state =
-      if state.generating? do
-        send_nuance(state, {:json, Protocol.interrupt_frame()})
-        state |> emit_response_stop(:interrupted) |> commit_assistant(:interrupted)
-      else
-        state
-      end
-
-    state =
-      if state.generating?,
-        do: %{state | generating?: false, discard?: true},
-        else: state
-
-    {[{:push, frame, :downstream}], state}
+  def handle_event(%Frames.Interruption{} = frame, {:ready, :generating}, data) do
+    send_nuance(data, {:json, Protocol.interrupt_frame()})
+    data = data |> emit_response_stop(:interrupted) |> commit_assistant(:interrupted)
+    {:next_state, {:ready, :discarding}, data, [{:push, frame, :downstream}]}
   end
 
-  def handle_frame(%Frames.Transcription{text: text} = frame, :downstream, state)
+  def handle_event(%Frames.Interruption{} = frame, _state, data),
+    do: {:keep_state, data, [{:push, frame, :downstream}]}
+
+  def handle_event(%Frames.Transcription{text: text} = frame, state, data)
       when is_binary(text) do
     message = if frame.speaker, do: "[#{frame.speaker}] #{text}", else: text
 
-    if state.responses_delegation? do
-      send_nuance(state, {:json, Protocol.user_message_item_frame(message)})
-      send_nuance(state, {:json, Protocol.response_create_frame()})
+    if data.responses_delegation? do
+      send_nuance(data, {:json, Protocol.user_message_item_frame(message)})
+      send_nuance(data, {:json, Protocol.response_create_frame()})
     else
-      send_nuance(state, {:json, Protocol.commentary_append_frame(message)})
-      send_nuance(state, {:json, Protocol.response_create_frame()})
+      send_nuance(data, {:json, Protocol.commentary_append_frame(message)})
+      send_nuance(data, {:json, Protocol.response_create_frame()})
     end
 
     extra =
@@ -213,195 +220,200 @@ defmodule Octoroom.Agent.Processors.NuanceLive do
       typed?: true
     }
 
-    state =
-      state
-      |> Map.merge(%{discard?: false, user_turn: user_turn})
+    data =
+      data
+      |> Map.put(:user_turn, user_turn)
       |> ConversationEvents.commit(:user, :completed)
       |> ConversationEvents.replace(:user, text)
       |> ConversationEvents.commit(:user, :completed, extra)
 
-    {[], state}
+    maybe_clear_discard(state, data, [])
   end
 
-  def handle_frame(%Frames.Prompt{text: text}, :downstream, state) do
-    send_nuance(state, {:json, Protocol.instructions_append_frame(text)})
-    send_nuance(state, {:json, Protocol.response_create_frame()})
-    {[{:notify, {:status, "Thinking"}}], %{state | discard?: false}}
+  def handle_event(%Frames.Prompt{text: text}, state, data) do
+    send_nuance(data, {:json, Protocol.instructions_append_frame(text)})
+    send_nuance(data, {:json, Protocol.response_create_frame()})
+    maybe_clear_discard(state, data, [{:notify, {:status, "Thinking"}}])
   end
 
-  def handle_frame(%Frames.LLMText{text: text}, :downstream, state) do
+  def handle_event(%Frames.LLMText{text: text}, state, data) do
     send_nuance(
-      state,
+      data,
       {:json, Protocol.commentary_append_frame("Say this to the user right now: " <> text)}
     )
 
-    send_nuance(state, {:json, Protocol.response_create_frame()})
-    {[], %{state | discard?: false}}
+    send_nuance(data, {:json, Protocol.response_create_frame()})
+    maybe_clear_discard(state, data, [])
   end
 
-  def handle_frame(%module{}, :downstream, state)
+  def handle_event(%module{}, _state, _data)
       when module in [
              Frames.LLMResponseStart,
              Frames.LLMResponseEnd,
              Frames.InputImage,
              Frames.VideoInactive
            ],
-      do: {[], state}
-
-  def handle_frame(frame, direction, state), do: {[{:push, frame, direction}], state}
+      do: :keep_state_and_data
 
   # -- Timers --
 
-  @impl true
-  def handle_timer(:user_idle, %{last_user_transcript_at: nil} = state),
-    do: {[], %{state | user_idle_timer?: false}}
+  def handle_event({:timer, :user_idle}, _state, %{last_user_transcript_at: nil} = data),
+    do: {:keep_state, %{data | user_idle_timer?: false}}
 
-  def handle_timer(:user_idle, state) do
-    case @user_idle_ms - (now() - state.last_user_transcript_at) do
+  def handle_event({:timer, :user_idle}, _state, data) do
+    case @user_idle_ms - (now() - data.last_user_transcript_at) do
       left when left > 0 ->
-        {[{:timer, :user_idle, left}], state}
+        {:keep_state, data, [{:timer, :user_idle, left}]}
 
       _idle ->
-        state = %{state | hearing?: false, user_idle_timer?: false}
-        {[], state}
+        {:keep_state, %{data | hearing?: false, user_idle_timer?: false}}
     end
   end
-
-  def handle_timer(_key, state), do: {[], state}
 
   # -- From Nuance Live session, PLI requests, and tool results --
 
-  @impl true
-  def handle_info({:nuance_live_socket, event}, state), do: event(event, state)
+  def handle_event({:info, {:nuance_live_socket, event}}, state, data),
+    do: event(event, state, data)
 
-  def handle_info(:octoroom_video_pli, state) do
-    send_nuance(state, :request_keyframe)
-    {[], state}
+  def handle_event({:info, :octoroom_video_pli}, _state, data) do
+    send_nuance(data, :request_keyframe)
+    {:keep_state, data}
   end
 
-  def handle_info({:octoroom_agent_speaker, speaker}, state),
-    do: {[], %{state | context: Map.put(state.context, :speaker, speaker)}}
+  def handle_event({:info, {:octoroom_agent_speaker, speaker}}, _state, data),
+    do: {:keep_state, %{data | context: Map.put(data.context, :speaker, speaker)}}
 
-  def handle_info({:octoroom_agent_frames, frames}, state),
-    do: {[], %{state | context: Map.put(state.context, :frames, frames)}}
+  def handle_event({:info, {:octoroom_agent_frames, frames}}, _state, data),
+    do: {:keep_state, %{data | context: Map.put(data.context, :frames, frames)}}
 
-  def handle_info({:octoroom_agent_async_tool_result, %{response: response} = result}, state) do
-    if is_pid(state.owner) do
-      send(state.owner, {:voice_pipeline, self(), {:tool_result, ToolResult.summary(result)}})
+  def handle_event(
+        {:info, {:octoroom_agent_async_tool_result, %{response: response} = result}},
+        state,
+        data
+      ) do
+    if is_pid(data.owner) do
+      send(data.owner, {:voice_pipeline, self(), {:tool_result, ToolResult.summary(result)}})
     end
 
-    pending = MapSet.delete(state.pending_tool_calls, result.call_id)
-    outputs = [{result.call_id, response} | state.completed_tool_outputs]
-
-    state = %{state | pending_tool_calls: pending, completed_tool_outputs: outputs}
-    state = maybe_flush_tool_results(state)
-
     events = if result.event, do: [{:notify, {:control, result.event}}], else: []
-    {events, state}
+
+    if ready?(state) and MapSet.member?(data.pending_tool_calls, result.call_id) do
+      pending = MapSet.delete(data.pending_tool_calls, result.call_id)
+      outputs = [{result.call_id, response} | data.completed_tool_outputs]
+
+      data = %{data | pending_tool_calls: pending, completed_tool_outputs: outputs}
+      data = maybe_flush_tool_results(data)
+      {:keep_state, data, events}
+    else
+      {:keep_state, data, events}
+    end
   end
 
-  def handle_info(_message, state), do: {[], state}
-
   @impl true
-  def terminate(_reason, %{session: session}) when is_pid(session) do
+  def terminate(_reason, _state, %{session: session}) when is_pid(session) do
     Session.close(session)
     :ok
   end
 
-  def terminate(_reason, _state), do: :ok
+  def terminate(_reason, _state, _data), do: :ok
 
   # -- Nuance Live events --
 
-  defp event(:connected, state), do: {[], state}
+  defp event(:connected, _state, _data), do: :keep_state_and_data
 
-  defp event(:camera_pli, %{last_video_input: input} = state) when is_binary(input),
-    do: {[{:notify, {:request_pli, input}}], state}
+  defp event(:camera_pli, _state, %{last_video_input: input} = data) when is_binary(input),
+    do: {:keep_state, data, [{:notify, {:request_pli, input}}]}
 
-  defp event(:camera_pli, state), do: {[], state}
+  defp event(:camera_pli, _state, _data), do: :keep_state_and_data
 
-  defp event({:status, status}, state), do: {[{:notify, {:status, status}}], state}
+  defp event({:status, status}, _state, _data),
+    do: {:keep_state_and_data, [{:notify, {:status, status}}]}
 
-  defp event({:session_started, _session}, state) do
-    dur = if state.connect_started_at, do: max(now() - state.connect_started_at, 0)
-    emit_session(state, :started, if(dur, do: %{duration_ms: dur}, else: %{}))
-    state = %{state | session_started?: true, connect_started_at: nil}
-    {[], maybe_send_initial(state)}
+  defp event({:session_started, _session}, _state, data) do
+    dur = if data.connect_started_at, do: max(now() - data.connect_started_at, 0)
+    emit_session(data, :started, if(dur, do: %{duration_ms: dur}, else: %{}))
+    data = %{data | connect_started_at: nil}
+    {:next_state, {:ready, :idle}, maybe_send_initial({:ready, :idle}, data)}
   end
 
-  defp event({:video_rtp, %ExRTP.Packet{} = packet, codec}, state) do
-    {[{:push, %Frames.OutputVideo{packet: packet, codec: codec}, :downstream}], state}
-  end
+  defp event({:video_rtp, %ExRTP.Packet{} = packet, codec}, _state, _data),
+    do:
+      {:keep_state_and_data,
+       [{:push, %Frames.OutputVideo{packet: packet, codec: codec}, :downstream}]}
 
-  defp event({:video_rtp, %ExRTP.Packet{} = packet}, state) do
-    {[{:push, %Frames.OutputVideo{packet: packet}, :downstream}], state}
-  end
+  defp event({:video_rtp, %ExRTP.Packet{} = packet}, _state, _data),
+    do: {:keep_state_and_data, [{:push, %Frames.OutputVideo{packet: packet}, :downstream}]}
 
-  defp event({:audio, _pcm, _rate}, %{discard?: true} = state), do: {[], state}
+  defp event({:audio, _pcm, _rate}, {:ready, :discarding}, _data), do: :keep_state_and_data
 
-  defp event({:audio, pcm, sample_rate: rate}, state) do
+  defp event({:audio, pcm, sample_rate: rate}, _state, data) do
     {out_pcm, resample} =
-      PCM16.resample_stream(pcm, rate, @output_sample_rate, state.out_resample)
+      PCM16.resample_stream(pcm, rate, @output_sample_rate, data.out_resample)
 
     ts = now()
 
-    state =
-      state
+    data =
+      data
       |> ensure_response_started(ts)
       |> record_response_audio(out_pcm, ts)
-      |> Map.merge(%{
-        generating?: true,
-        hearing?: false,
-        out_resample: resample
-      })
+      |> Map.merge(%{hearing?: false, out_resample: resample})
 
-    if out_pcm == <<>> do
-      {[], state}
-    else
-      frame = %Frames.OutputAudio{audio: out_pcm, sample_rate: @output_sample_rate}
-      {[{:push, frame, :downstream}], state}
-    end
+    actions =
+      if out_pcm == <<>>,
+        do: [],
+        else: [
+          {:push, %Frames.OutputAudio{audio: out_pcm, sample_rate: @output_sample_rate},
+           :downstream}
+        ]
+
+    {:next_state, {:ready, :generating}, data, actions}
   end
 
-  defp event({:transcription_delta, :user, text}, state) do
+  defp event({:transcription_delta, :user, text}, state, data) do
     ts = now()
-    state = state |> ConversationEvents.append(:user, text) |> track_user_turn(text, ts)
+    data = data |> ConversationEvents.append(:user, text) |> track_user_turn(text, ts)
 
-    {notify, state} =
-      if String.trim(text) != "" and not state.hearing? and not state.generating?,
-        do: {[{:notify, :user_speaking}], %{state | hearing?: true}},
-        else: {[], state}
+    {notify, data} =
+      if String.trim(text) != "" and not data.hearing? and state != {:ready, :generating},
+        do: {[{:notify, :user_speaking}], %{data | hearing?: true}},
+        else: {[], data}
 
-    {timers, state} = ensure_user_idle_timer(%{state | last_user_transcript_at: ts})
-    {notify ++ timers, state}
+    {timers, data} = ensure_user_idle_timer(%{data | last_user_transcript_at: ts})
+    {:keep_state, data, notify ++ timers}
   end
 
-  defp event({:transcription_done, :user, text, _meta}, state) do
-    state =
-      state
+  defp event({:transcription_done, :user, text, _meta}, _state, data) do
+    data =
+      data
       |> ConversationEvents.replace(:user, text)
       |> ConversationEvents.commit(:user, :completed)
       |> Map.put(:hearing?, false)
 
-    {[], state}
+    {:keep_state, data}
   end
 
-  defp event({:transcription, :assistant, _text}, %{discard?: true} = state), do: {[], state}
+  defp event({:transcription, :assistant, _text}, {:ready, :discarding}, _data),
+    do: :keep_state_and_data
 
-  defp event({:transcription, :assistant, text}, state) do
+  defp event({:transcription, :assistant, text}, _state, data) do
     ts = now()
 
-    state =
-      state
+    data =
+      data
       |> ConversationEvents.commit(:user, :completed)
       |> ConversationEvents.append(:assistant, text)
       |> ensure_response_started(ts)
-      |> Map.merge(%{generating?: true, hearing?: false})
+      |> Map.put(:hearing?, false)
 
-    {[], state}
+    {:next_state, {:ready, :generating}, data}
   end
 
-  defp event({:output_audio_done, reason, _frame}, state) do
-    text = assistant_text(state)
+  # External interruption already committed the cut reply; don't emit a duplicate.
+  defp event({:output_audio_done, _reason, _frame}, {:ready, :discarding}, data),
+    do: {:next_state, {:ready, :idle}, %{data | response: nil}}
+
+  defp event({:output_audio_done, reason, _frame}, {:ready, :generating}, data) do
+    text = assistant_text(data)
 
     status =
       case reason do
@@ -410,80 +422,77 @@ defmodule Octoroom.Agent.Processors.NuanceLive do
         _ -> :completed
       end
 
-    state =
-      if state.generating? do
-        state
-        |> emit_response_stop(if(status == :completed, do: :ok, else: :interrupted))
-        |> commit_assistant(status)
-      else
-        state
-      end
+    data =
+      data
+      |> emit_response_stop(if(status == :completed, do: :ok, else: :interrupted))
+      |> commit_assistant(status)
 
-    state = %{state | generating?: false, discard?: false}
-
-    {[
+    {:next_state, {:ready, :idle}, data,
+     [
        {:push, %Frames.AssistantMessage{text: text, interrupted?: status != :completed},
         :downstream}
-     ], state}
+     ]}
   end
 
-  defp event({:tool_call, _delegation_id, calls}, state) do
+  defp event({:output_audio_done, _reason, _frame}, _state, _data), do: :keep_state_and_data
+
+  defp event({:tool_call, _delegation_id, calls}, _state, data) do
     ids = for call <- calls, is_binary(call[:id]), do: call.id
-    pending = Enum.reduce(ids, state.pending_tool_calls, &MapSet.put(&2, &1))
-    ToolExecutor.run_async(calls, state.tools, state.context, reply_to: state.reply_to)
-    {[], %{state | pending_tool_calls: pending}}
+    pending = Enum.reduce(ids, data.pending_tool_calls, &MapSet.put(&2, &1))
+    ToolExecutor.run_async(calls, data.tools, data.context, reply_to: data.reply_to)
+    {:keep_state, %{data | pending_tool_calls: pending}}
   end
 
-  defp event({:response_completed, _delegation_id, _inner}, state) do
-    state = maybe_flush_tool_results(%{state | step_completed?: true})
-    {[], state}
+  defp event({:response_completed, _delegation_id, _inner}, _state, data) do
+    data = maybe_flush_tool_results(%{data | step_completed?: true})
+    {:keep_state, data}
   end
 
-  defp event({:delegation_created, delegation}, state),
-    do: {[{:notify, {:delegation, delegation}}], state}
+  defp event({:delegation_created, delegation}, _state, _data),
+    do: {:keep_state_and_data, [{:notify, {:delegation, delegation}}]}
 
-  defp event({:error, error}, state) do
+  defp event({:error, error}, _state, data) do
     Logger.warning("Nuance Live error: #{inspect(error)}")
-    emit_session(state, :error, %{}, %{reason: error})
+    emit_session(data, :error, %{}, %{reason: error})
     fatal? = fatal_error?(error)
     frame = %Frames.Error{processor: __MODULE__, reason: error, fatal?: fatal?}
-    {[{:push, frame, :upstream}], state}
+    {:keep_state, data, [{:push, frame, :upstream}]}
   end
 
-  defp event({:session_closed, reason, _frame}, state) do
+  defp event({:session_closed, reason, _frame}, state, data) do
     Logger.info("Nuance Live session closed: #{inspect(reason)}")
-    emit_session(state, :closed, %{}, %{reason: reason})
-    state = finish_open_turns(state, :completed)
-    {[], %{state | session_started?: false, generating?: false, discard?: false, hearing?: false}}
+    emit_session(data, :closed, %{}, %{reason: reason})
+    data = finish_open_turns(state, data, :completed)
+    {:next_state, :connecting, data}
   end
 
-  defp event({:conversation_ended, reason}, state) do
+  defp event({:conversation_ended, reason}, state, data) do
     Logger.info("Nuance Live conversation ended: #{inspect(reason)}")
-    emit_session(state, :closed, %{}, %{reason: reason})
-    state = finish_open_turns(state, :completed)
-    {[], %{state | session_started?: false, generating?: false, discard?: false, hearing?: false}}
+    emit_session(data, :closed, %{}, %{reason: reason})
+    data = finish_open_turns(state, data, :completed)
+    {:next_state, :connecting, data}
   end
 
-  defp event({:disconnected, reason}, state) do
+  defp event({:disconnected, reason}, state, data) do
     Logger.warning("Nuance Live disconnected: #{inspect(reason)}")
-    emit_session(state, :disconnected, %{}, %{reason: reason})
-    state = finish_open_turns(state, :failed)
+    emit_session(data, :disconnected, %{}, %{reason: reason})
+    data = finish_open_turns(state, data, :failed)
     frame = %Frames.Error{processor: __MODULE__, reason: {:disconnected, reason}, fatal?: true}
 
-    {[{:notify, {:status, "Disconnected"}}, {:push, frame, :upstream}],
-     %{
-       state
-       | session_started?: false,
-         generating?: false,
-         discard?: false,
-         hearing?: false,
-         pending_tool_calls: MapSet.new(),
-         completed_tool_outputs: [],
-         step_completed?: false
-     }}
+    {:next_state, :connecting, data,
+     [{:notify, {:status, "Disconnected"}}, {:push, frame, :upstream}]}
   end
 
-  defp event(_event, state), do: {[], state}
+  defp event(_event, _state, _data), do: :keep_state_and_data
+
+  defp ready?({:ready, _}), do: true
+  defp ready?(_), do: false
+
+  defp maybe_clear_discard({:ready, :discarding}, data, actions),
+    do: {:next_state, {:ready, :idle}, %{data | response: nil}, actions}
+
+  defp maybe_clear_discard(_state, data, actions),
+    do: {:keep_state, data, actions}
 
   defp fatal_error?({kind, _, _})
        when kind in [:session_token_failed, :conversation_failed],
@@ -495,92 +504,92 @@ defmodule Octoroom.Agent.Processors.NuanceLive do
 
   defp fatal_error?(_other), do: false
 
-  defp finish_open_turns(state, status) do
-    state = ConversationEvents.commit(state, :user, status)
+  defp finish_open_turns(state, data, status) do
+    data = ConversationEvents.commit(data, :user, status)
 
-    if state.generating?,
+    if state == {:ready, :generating},
       do:
-        state
+        data
         |> emit_response_stop(if(status == :failed, do: :error, else: :ok))
         |> commit_assistant(status),
-      else: state
+      else: %{data | response: nil}
   end
 
   defp maybe_flush_tool_results(
-         %{step_completed?: true, completed_tool_outputs: [_ | _] = outputs} = state
+         %{step_completed?: true, completed_tool_outputs: [_ | _] = outputs} = data
        ) do
-    if MapSet.size(state.pending_tool_calls) == 0 do
+    if MapSet.size(data.pending_tool_calls) == 0 do
       outputs
       |> Enum.reverse()
       |> Enum.each(fn {call_id, response} ->
-        send_nuance(state, {:json, Protocol.tool_output_frame(call_id, response)})
+        send_nuance(data, {:json, Protocol.tool_output_frame(call_id, response)})
       end)
 
-      send_nuance(state, {:json, Protocol.response_create_frame()})
-      %{state | completed_tool_outputs: [], step_completed?: false}
+      send_nuance(data, {:json, Protocol.response_create_frame()})
+      %{data | completed_tool_outputs: [], step_completed?: false}
     else
-      state
+      data
     end
   end
 
-  defp maybe_flush_tool_results(%{step_completed?: true, completed_tool_outputs: []} = state) do
-    if MapSet.size(state.pending_tool_calls) == 0,
-      do: %{state | step_completed?: false},
-      else: state
+  defp maybe_flush_tool_results(%{step_completed?: true, completed_tool_outputs: []} = data) do
+    if MapSet.size(data.pending_tool_calls) == 0,
+      do: %{data | step_completed?: false},
+      else: data
   end
 
-  defp maybe_flush_tool_results(state), do: state
+  defp maybe_flush_tool_results(data), do: data
 
-  defp maybe_send_initial(%{sent_initial?: false, started?: true, session_started?: true} = state)
-       when is_binary(state.initial_say) and state.initial_say != "" do
+  defp maybe_send_initial({:ready, _}, %{sent_initial?: false, started?: true} = data)
+       when is_binary(data.initial_say) and data.initial_say != "" do
     send_nuance(
-      state,
+      data,
       {:json,
        Protocol.response_create_frame(
-         instructions: "Say this to the user right now: " <> state.initial_say
+         instructions: "Say this to the user right now: " <> data.initial_say
        )}
     )
 
-    %{state | sent_initial?: true}
+    %{data | sent_initial?: true}
   end
 
-  defp maybe_send_initial(%{sent_initial?: false, started?: true, session_started?: true} = state)
-       when is_binary(state.initial_prompt) and state.initial_prompt != "" do
+  defp maybe_send_initial({:ready, _}, %{sent_initial?: false, started?: true} = data)
+       when is_binary(data.initial_prompt) and data.initial_prompt != "" do
     send_nuance(
-      state,
-      {:json, Protocol.response_create_frame(instructions: state.initial_prompt)}
+      data,
+      {:json, Protocol.response_create_frame(instructions: data.initial_prompt)}
     )
 
-    %{state | sent_initial?: true}
+    %{data | sent_initial?: true}
   end
 
-  defp maybe_send_initial(state), do: state
+  defp maybe_send_initial(_state, data), do: data
 
-  defp ensure_user_idle_timer(%{user_idle_timer?: true} = state), do: {[], state}
+  defp ensure_user_idle_timer(%{user_idle_timer?: true} = data), do: {[], data}
 
-  defp ensure_user_idle_timer(state),
-    do: {[{:timer, :user_idle, @user_idle_ms}], %{state | user_idle_timer?: true}}
+  defp ensure_user_idle_timer(data),
+    do: {[{:timer, :user_idle, @user_idle_ms}], %{data | user_idle_timer?: true}}
 
-  defp assistant_text(state) do
-    case get_in(state, [:conversation_events, :pending, :assistant]) do
+  defp assistant_text(data) do
+    case get_in(data, [:conversation_events, :pending, :assistant]) do
       text when is_binary(text) -> text
       _ -> ""
     end
   end
 
-  defp commit_assistant(state, status),
-    do: ConversationEvents.commit(state, :assistant, status)
+  defp commit_assistant(data, status),
+    do: ConversationEvents.commit(data, :assistant, status)
 
   defp now, do: System.monotonic_time(:millisecond)
 
   # -- Telemetry --
 
-  defp track_user_turn(state, text, ts) do
+  defp track_user_turn(data, text, ts) do
     if String.trim(text || "") == "" do
-      state
+      data
     else
       user_turn =
-        case state.user_turn do
+        case data.user_turn do
           %{typed?: false} = ut ->
             %{ut | last_at: ts, text: ut.text <> text}
 
@@ -588,14 +597,14 @@ defmodule Octoroom.Agent.Processors.NuanceLive do
             %{started_at: ts, last_at: ts, text: text, speaker: nil, source: nil, typed?: false}
         end
 
-      %{state | user_turn: user_turn}
+      %{data | user_turn: user_turn}
     end
   end
 
-  defp ensure_response_started(%{response: %{} = _} = state, _ts), do: state
+  defp ensure_response_started(%{response: %{} = _} = data, _ts), do: data
 
-  defp ensure_response_started(state, ts) do
-    user = state.user_turn
+  defp ensure_response_started(data, ts) do
+    user = data.user_turn
 
     response = %{
       started_at: ts,
@@ -613,15 +622,15 @@ defmodule Octoroom.Agent.Processors.NuanceLive do
     :telemetry.execute(
       [:octoroom_agent, :live, :response, :start],
       %{system_time: System.system_time(), monotonic_time: System.monotonic_time()},
-      live_meta(state, %{speaker: response.speaker, typed: response.typed?})
+      live_meta(data, %{speaker: response.speaker, typed: response.typed?})
     )
 
-    %{state | response: response, user_turn: nil}
+    %{data | response: response, user_turn: nil}
   end
 
-  defp record_response_audio(state, <<>>, _ts), do: state
+  defp record_response_audio(data, <<>>, _ts), do: data
 
-  defp record_response_audio(%{response: r} = state, pcm, ts) do
+  defp record_response_audio(%{response: r} = data, pcm, ts) do
     first_audio_at =
       if r.first_audio_at == nil do
         latency_ms = if r.user_last_at, do: max(ts - r.user_last_at, 0)
@@ -635,7 +644,7 @@ defmodule Octoroom.Agent.Processors.NuanceLive do
         :telemetry.execute(
           [:octoroom_agent, :live, :response, :first_audio],
           measurements,
-          live_meta(state, %{speaker: r.speaker, typed: r.typed?})
+          live_meta(data, %{speaker: r.speaker, typed: r.typed?})
         )
 
         ts
@@ -644,7 +653,7 @@ defmodule Octoroom.Agent.Processors.NuanceLive do
       end
 
     %{
-      state
+      data
       | response: %{
           r
           | first_audio_at: first_audio_at,
@@ -654,10 +663,10 @@ defmodule Octoroom.Agent.Processors.NuanceLive do
     }
   end
 
-  defp emit_response_stop(state, status, reason \\ nil)
-  defp emit_response_stop(%{response: nil} = state, _status, _reason), do: state
+  defp emit_response_stop(data, status, reason \\ nil)
+  defp emit_response_stop(%{response: nil} = data, _status, _reason), do: data
 
-  defp emit_response_stop(%{response: r} = state, status, reason) do
+  defp emit_response_stop(%{response: r} = data, status, reason) do
     ended_at = now()
     duration_ms = max(ended_at - r.started_at, 0)
     duration = System.convert_time_unit(duration_ms, :millisecond, :native)
@@ -686,36 +695,36 @@ defmodule Octoroom.Agent.Processors.NuanceLive do
         input: r.source,
         typed: r.typed?,
         user_text: if(r.user_text not in [nil, ""], do: r.user_text),
-        assistant_text: assistant_text(state)
+        assistant_text: assistant_text(data)
       }
       |> then(fn m -> if reason, do: Map.put(m, :reason, reason), else: m end)
 
     :telemetry.execute(
       [:octoroom_agent, :live, :response, :stop],
       measurements,
-      live_meta(state, extra)
+      live_meta(data, extra)
     )
 
-    %{state | response: nil}
+    %{data | response: nil}
   end
 
-  defp emit_session(state, event, measurements, extra \\ %{}) do
+  defp emit_session(data, event, measurements, extra \\ %{}) do
     :telemetry.execute(
       [:octoroom_agent, :live, :session],
       Map.merge(
         %{system_time: System.system_time(), monotonic_time: System.monotonic_time()},
         measurements
       ),
-      live_meta(state, Map.put(extra, :event, event))
+      live_meta(data, Map.put(extra, :event, event))
     )
   end
 
-  defp live_meta(state, extra) do
-    state.telemetry
+  defp live_meta(data, extra) do
+    data.telemetry
     |> Map.merge(%{
       provider: :nuance,
       model: "nuance_live",
-      voice: state.persona,
+      voice: data.persona,
       transport: :livekit
     })
     |> Map.merge(extra)

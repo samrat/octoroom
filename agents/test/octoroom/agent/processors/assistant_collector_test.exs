@@ -137,4 +137,29 @@ defmodule Octoroom.Agent.Processors.AssistantCollectorTest do
 
     assert [%Frames.AssistantMessage{interrupted?: false}] = messages(harness)
   end
+
+  test "a new reply while awaiting flush settles the cut reply before starting" do
+    harness =
+      start()
+      |> reply()
+      |> Harness.push(%Frames.Interruption{})
+      |> Harness.push([
+        %Frames.LLMResponseStart{},
+        %Frames.LLMText{text: "Second reply."},
+        %Frames.LLMResponseEnd{}
+      ])
+
+    assert [
+             %Frames.AssistantMessage{interrupted?: false, text: first},
+             %Frames.AssistantMessage{interrupted?: false, text: "Second reply."}
+           ] = messages(harness)
+
+    assert first =~ "Sure, I'll add Acme."
+    refute Harness.timer_pending?(harness, :collector, :flush_timeout)
+  end
+
+  test "a stray LLMResponseEnd while idle does not emit an empty message" do
+    harness = start() |> Harness.push(%Frames.LLMResponseEnd{})
+    assert messages(harness) == []
+  end
 end

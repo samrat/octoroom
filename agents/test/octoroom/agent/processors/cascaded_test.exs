@@ -246,6 +246,34 @@ defmodule Octoroom.Agent.Processors.CascadedTest do
     assert spoken == ["audio:Heard: Book Thursday.."]
   end
 
+  test "a late PreemptiveLLMContext does not clobber a promoted active reply" do
+    request = fn _opts, emit ->
+      emit.({:text_delta, "Promoted reply."})
+      {:ok, %{text: "Promoted reply.", function_calls: [], continuation: []}}
+    end
+
+    messages = [%{role: "user", content: "hello"}]
+
+    harness =
+      processor(:llm, Processors.LLM, request: request)
+      |> Harness.start!(async: :manual)
+      |> Harness.push(%Frames.PreemptiveLLMContext{messages: messages, tools: []})
+      # Promote while the speculative task is still pending.
+      |> Harness.push(%Frames.LLMContext{messages: messages, tools: []})
+      # Late speculative context must not cancel the active promoted reply.
+      |> Harness.push(%Frames.PreemptiveLLMContext{
+        messages: [%{role: "user", content: "stray"}],
+        tools: []
+      })
+      |> Harness.run_tasks()
+
+    assert [
+             %Frames.LLMResponseStart{},
+             %Frames.LLMText{text: "Promoted reply."},
+             %Frames.LLMResponseEnd{}
+           ] = Harness.outputs(harness)
+  end
+
   defp apply_command({:output, frame}, harness),
     do: %{harness | outputs: [frame | harness.outputs]}
 

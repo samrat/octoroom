@@ -61,4 +61,29 @@ defmodule Octoroom.Agent.Processors.TTSTest do
     assert [{:provider_down, false}] = Harness.errors(harness)
     assert [%Frames.OutputAudio{audio: "good"}] = Harness.outputs(harness, Frames.OutputAudio)
   end
+
+  test "text queued after a held LLMResponseEnd starts the next response after TTSStopped" do
+    harness =
+      start()
+      |> Harness.push([
+        %Frames.Text{text: "First."},
+        %Frames.LLMResponseEnd{},
+        %Frames.Text{text: "Second."},
+        %Frames.LLMResponseEnd{}
+      ])
+      |> Harness.run_tasks()
+
+    assert [
+             %Frames.TTSStarted{},
+             %Frames.TTSText{text: "First."},
+             %Frames.OutputAudio{audio: "<First.>"},
+             %Frames.TTSStopped{},
+             %Frames.LLMResponseEnd{},
+             %Frames.TTSStarted{},
+             %Frames.TTSText{text: "Second."},
+             %Frames.OutputAudio{audio: "<Second.>"},
+             %Frames.TTSStopped{},
+             %Frames.LLMResponseEnd{}
+           ] = Harness.outputs(harness)
+  end
 end

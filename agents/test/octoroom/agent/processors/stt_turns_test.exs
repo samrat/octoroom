@@ -73,4 +73,18 @@ defmodule Octoroom.Agent.Processors.STTTurnsTest do
 
     assert Harness.upstream(harness) == []
   end
+
+  test "a late interim transcript after VAD stop does not trigger a second barge-in" do
+    harness =
+      processor(:turns, STTTurns, interrupt: false)
+      |> Harness.start!()
+      |> Harness.push([
+        %Frames.VADUserStartedSpeaking{},
+        %Frames.InterimTranscription{text: "hello"},
+        %Frames.VADUserStoppedSpeaking{},
+        %Frames.InterimTranscription{text: "hello there"}
+      ])
+
+    assert starts(harness) == 1
+  end
 end

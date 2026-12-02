@@ -18,7 +18,7 @@ defmodule Octoroom.Agent.Processors.Tools do
     * `:when_idle` - once the user isn't speaking and no reply is running
 
   Waiting results are postponed (this is a `Octoroom.Agent.Processor.StateMachine`
-  with the states `:idle`, `:user_speaking` and `:responding`).
+  with the states `:idle`, `:user_speaking`, `:responding`, and `:tool_round`).
 
   Options (default to the host context's values): `:tools`, `:context`
   (the tools' context map). The agent worker sets the context's `:speaker`
@@ -51,10 +51,15 @@ defmodule Octoroom.Agent.Processors.Tools do
        context: Keyword.get(opts, :context, Map.get(ctx, :context, %{})) || %{},
        executor: [],
        runner: Map.get(ctx, :runner),
-       tool_round?: false,
        progress_message: nil
      }}
   end
+
+  @impl true
+  def state_enter(:tool_round, _new, data),
+    do: {:keep_state, %{data | progress_message: nil}, [cancel_progress()]}
+
+  def state_enter(_old, _new, _data), do: :keep_state_and_data
 
   @impl true
   def handle_event(%Frames.UserStartedSpeaking{} = frame, _state, data),
@@ -64,9 +69,9 @@ defmodule Octoroom.Agent.Processors.Tools do
     do: {:next_state, :idle, data, [{:push, frame, :downstream}]}
 
   def handle_event(%Frames.LLMResponseStart{} = frame, _state, data),
-    do: {:next_state, :responding, %{data | tool_round?: false}, [{:push, frame, :downstream}]}
+    do: {:next_state, :responding, data, [{:push, frame, :downstream}]}
 
-  def handle_event(%Frames.LLMResponseEnd{} = frame, :responding, %{tool_round?: false} = data),
+  def handle_event(%Frames.LLMResponseEnd{} = frame, :responding, data),
     do: {:next_state, :idle, data, [{:push, frame, :downstream}]}
 
   def handle_event(%Frames.ToolCalls{} = frame, _state, data) do
@@ -94,13 +99,11 @@ defmodule Octoroom.Agent.Processors.Tools do
       {results, context}
     end
 
-    progress =
+    {progress_message, progress} =
       case not frame.spoke? and sync_calls != [] and Tool.progress_for(sync_calls, tools) do
-        {message, delay_ms} -> [{:timer, :progress, delay_ms}] |> then(&{message, &1})
+        {message, delay_ms} -> {message, [{:timer, :progress, delay_ms}]}
         _none -> {nil, []}
       end
-
-    {progress_message, progress} = progress
 
     meta = %{
       provider: frame.provider,
@@ -109,12 +112,12 @@ defmodule Octoroom.Agent.Processors.Tools do
       call_count: length(frame.calls)
     }
 
-    {:keep_state, %{data | tool_round?: true, progress_message: progress_message},
+    {:next_state, :tool_round, %{data | progress_message: progress_message},
      [{:push, frame, :downstream}, {:async, {:run, frame}, run, meta}] ++ progress}
   end
 
   # A blocking round finished.
-  def handle_event({:async, {:run, calls}, {:done, {results, context}}}, _state, data) do
+  def handle_event({:async, {:run, calls}, {:done, {results, context}}}, state, data) do
     sync_outputs =
       Enum.map(results, fn {response, _event} ->
         %{call_id: response.id, name: response.name, response: response.response}
@@ -135,15 +138,20 @@ defmodule Octoroom.Agent.Processors.Tools do
       (calls.continuation || []) ++
         LLM.tool_result_messages(calls.provider || :google, in_order(calls.calls, outputs))
 
-    {:keep_state, %{data | context: context},
-     events ++
-       [
-         cancel_progress(),
-         {:push, %Frames.ToolResults{messages: messages, results: summaries}, :upstream}
-       ]}
+    actions =
+      events ++ [{:push, %Frames.ToolResults{messages: messages, results: summaries}, :upstream}]
+
+    case state do
+      :tool_round ->
+        {:next_state, :responding, %{data | context: context}, actions}
+
+      _other ->
+        {:keep_state, %{data | context: context, progress_message: nil},
+         [cancel_progress() | actions]}
+    end
   end
 
-  def handle_event({:async, {:run, calls}, {:failed, reason}}, _state, data) do
+  def handle_event({:async, {:run, calls}, {:failed, reason}}, state, data) do
     Logger.warning("tool calls failed: #{inspect(reason)}")
 
     outputs =
@@ -154,14 +162,18 @@ defmodule Octoroom.Agent.Processors.Tools do
     messages =
       (calls.continuation || []) ++ LLM.tool_result_messages(calls.provider || :google, outputs)
 
-    {:keep_state, data,
-     [
-       cancel_progress(),
-       {:push, %Frames.ToolResults{messages: messages, results: summaries}, :upstream}
-     ]}
+    actions = [{:push, %Frames.ToolResults{messages: messages, results: summaries}, :upstream}]
+
+    case state do
+      :tool_round ->
+        {:next_state, :responding, data, actions}
+
+      _other ->
+        {:keep_state, %{data | progress_message: nil}, [cancel_progress() | actions]}
+    end
   end
 
-  def handle_event({:timer, :progress}, :responding, %{progress_message: message} = data)
+  def handle_event({:timer, :progress}, :tool_round, %{progress_message: message} = data)
       when is_binary(message),
       do:
         {:keep_state, %{data | progress_message: nil},
@@ -187,7 +199,7 @@ defmodule Octoroom.Agent.Processors.Tools do
       {:interrupt, :user_speaking} ->
         {:keep_state, data, [:postpone]}
 
-      {:interrupt, :responding} ->
+      {:interrupt, busy} when busy in [:responding, :tool_round] ->
         {:next_state, :idle, data, event ++ [{:push, %Frames.Interruption{}, :downstream}, frame]}
 
       {:interrupt, :idle} ->
@@ -205,8 +217,11 @@ defmodule Octoroom.Agent.Processors.Tools do
     end
   end
 
+  def handle_event(%Frames.Interruption{}, state, data) when state in [:responding, :tool_round],
+    do: {:next_state, :idle, data}
+
   def handle_event(%Frames.Interruption{}, _state, data),
-    do: {:keep_state, %{data | tool_round?: false}, [cancel_progress()]}
+    do: {:keep_state, data}
 
   defp cancel_progress, do: {:cancel_timer, :progress}
 

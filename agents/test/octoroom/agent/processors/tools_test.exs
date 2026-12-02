@@ -86,4 +86,27 @@ defmodule Octoroom.Agent.Processors.ToolsTest do
     # The control event reaches the owner once.
     assert Harness.notifications(harness) == [{:control, %{type: "package_update"}}]
   end
+
+  test "an interruption ends a responding turn so when_idle results deliver" do
+    harness =
+      harness()
+      |> Harness.push(%Frames.LLMResponseStart{})
+      |> deliver(result(:when_idle))
+
+    assert delivered(harness) == []
+
+    harness = Harness.push(harness, %Frames.Interruption{})
+    assert Harness.state(harness, :tools).name == :idle
+    assert [%{scheduling: :when_idle}] = delivered(harness)
+  end
+
+  test "an interruption while the user is speaking keeps when_idle results waiting" do
+    harness =
+      harness()
+      |> Harness.push([%Frames.UserStartedSpeaking{}, %Frames.Interruption{}])
+      |> deliver(result(:when_idle))
+
+    assert Harness.state(harness, :tools).name == :user_speaking
+    assert delivered(harness) == []
+  end
 end

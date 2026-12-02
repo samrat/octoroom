@@ -50,8 +50,9 @@ defmodule Octoroom.Agent.Processor.StateMachine do
               {:ok, state_name :: term(), data :: term()} | {:error, term()}
   @callback handle_event(event :: term(), state_name :: term(), data :: term()) :: term()
   @callback state_enter(old :: term(), new :: term(), data :: term()) :: term()
+  @callback terminate(reason :: term(), state_name :: term(), data :: term()) :: term()
 
-  @optional_callbacks state_enter: 3
+  @optional_callbacks state_enter: 3, terminate: 3
 
   @state_timeout :__state_timeout__
 
@@ -98,8 +99,16 @@ defmodule Octoroom.Agent.Processor.StateMachine do
       def handle_update(opts, state),
         do: Octoroom.Agent.Processor.StateMachine.event(__MODULE__, {:update, opts}, state)
 
-      def terminate(_reason, _state), do: :ok
+      def terminate(reason, state),
+        do: Octoroom.Agent.Processor.StateMachine.terminate(__MODULE__, reason, state)
     end
+  end
+
+  @doc false
+  def terminate(module, reason, state) do
+    if function_exported?(module, :terminate, 3),
+      do: module.terminate(reason, state.name, state.data),
+      else: :ok
   end
 
   @doc false

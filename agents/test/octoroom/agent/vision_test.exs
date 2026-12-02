@@ -327,7 +327,7 @@ defmodule Octoroom.Agent.VisionTest do
 
       frames = %{"alice/camera" => %{data: @jpeg_a, source: "camera", speaker: "Alice"}}
       {_, core} = Core.info(core, :openai, {:octoroom_agent_frames, frames})
-      assert Core.stage_state(core, :openai).context.frames == frames
+      assert Core.stage_state(core, :openai).data.context.frames == frames
     end
   end
 end

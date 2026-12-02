@@ -328,4 +328,36 @@ defmodule Octoroom.Agent.Processors.OpenAILiveTest do
       OpenAILive.init([model: "gpt-live-1.1", idle_timeout_s: 4], %{})
     end
   end
+
+  test "late async tool results after disconnect do not send spurious response.create" do
+    harness =
+      live(
+        start(),
+        {:tool_call, [%{id: "c1", name: "add_row", args: %{}}]}
+      )
+
+    assert_receive {:octoroom_agent_async_tool_result, %{call_id: "c1"}} = r1
+
+    harness =
+      harness
+      |> live({:disconnected, :closed})
+      |> live({:session_started, %{"id" => "live_2"}})
+
+    Test.info(harness, :openai, r1)
+    refute_received {:to_openai, {:tool_output, "c1", _}}
+    refute_received {:to_openai, :response_create}
+  end
+
+  test "disconnect cancels pending initial_prompt timer so it retries after reconnect" do
+    harness = start(initial_prompt: "Greet them.")
+    assert Test.timer_pending?(harness, :openai, :initial_prompt)
+
+    harness = live(harness, {:disconnected, :closed})
+    refute Test.timer_pending?(harness, :openai, :initial_prompt)
+
+    harness = live(harness, {:session_started, %{"id" => "live_2"}})
+    assert Test.timer_pending?(harness, :openai, :initial_prompt)
+    Test.fire_timer(harness, :openai, :initial_prompt)
+    assert_received {:to_openai, {:commentary, "Greet them."}}
+  end
 end

@@ -290,4 +290,39 @@ defmodule Octoroom.Agent.Processors.GeminiLiveTest do
     assert setup[:output_audio_transcription] == false
     assert setup[:response_modalities] == ["AUDIO"]
   end
+
+  test "a second external interruption while discarding does not double-commit, and typed input resumes playback" do
+    harness =
+      start()
+      |> live({:audio, <<0, 0>>, sample_rate: 24_000})
+      |> live({:transcription, :assistant, "Half", false})
+      |> Test.push(%Frames.Interruption{})
+      |> Test.push(%Frames.Interruption{})
+
+    assert_received {:voice_pipeline, _,
+                     {:conversation, %{role: "assistant", text: "Half", interrupted: true}}}
+
+    refute_received {:voice_pipeline, _, {:conversation, %{role: "assistant"}}}
+
+    # A typed turn clears discarding so the model's new reply plays.
+    harness =
+      harness
+      |> Test.push(%Frames.Transcription{text: "Actually, wait", speaker: "Sam"})
+      |> live({:audio, <<2, 2>>, sample_rate: 24_000})
+
+    assert %Frames.OutputAudio{audio: <<2, 2>>} = List.last(Test.outputs(harness))
+  end
+
+  test "disconnect cancels pending initial_prompt timer so it retries on reconnect" do
+    harness = start(initial_prompt: "Greet them.")
+    assert Test.timer_pending?(harness, :gemini, :initial_prompt)
+
+    harness = live(harness, {:disconnected, :closed})
+    refute Test.timer_pending?(harness, :gemini, :initial_prompt)
+
+    harness = live(harness, :setup_complete)
+    assert Test.timer_pending?(harness, :gemini, :initial_prompt)
+    Test.fire_timer(harness, :gemini, :initial_prompt)
+    assert_received {:to_gemini, {:text, "Greet them."}}
+  end
 end

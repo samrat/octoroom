@@ -5,6 +5,10 @@ defmodule Octoroom.Agent.Processors.OpenAILive do
   `OutputAudio` out (24 kHz). The model listens and speaks simultaneously and
   takes its own turns.
 
+  Implemented as an `Octoroom.Agent.Processor.StateMachine` with states
+  `:connecting`, `{:ready, :idle}`, `{:ready, :generating}`,
+  `{:ready, :discarding}`, and `:paused`.
+
   Turns from the agent come in as text sent through `session.commentary.append`:
   a `Transcription` (typed by a participant, sent as `[speaker] text`), a
   `Prompt` (from the app), and `LLMText` (`Octoroom.Agent.say/3`, which asks
@@ -44,13 +48,12 @@ defmodule Octoroom.Agent.Processors.OpenAILive do
   feed its events with `{:openai_live_socket, event}`.
   """
 
-  use Octoroom.Agent.Processor
+  use Octoroom.Agent.Processor.StateMachine
 
   require Logger
 
   alias Octoroom.Agent.Audio.PCM16
   alias Octoroom.Agent.ConversationEvents
-  alias Octoroom.Agent.Frames
   alias Octoroom.Agent.OpenAILive.{Protocol, WebRTC, WebSocket}
   alias Octoroom.Agent.Restore
   alias Octoroom.Agent.ToolExecutor
@@ -126,7 +129,7 @@ defmodule Octoroom.Agent.Processors.OpenAILive do
         tools: tools
       ] ++ Keyword.take(opts, [:initial_items, :idle_timeout_s, :wake_policy])
 
-    state = %{
+    data = %{
       send: Keyword.get(opts, :send),
       transport: transport,
       model: model,
@@ -145,11 +148,8 @@ defmodule Octoroom.Agent.Processors.OpenAILive do
       in_resample: nil,
       out_resample: nil,
       started?: false,
-      session_started?: false,
       sent_initial?: false,
       input_muted?: false,
-      generating?: false,
-      discard?: false,
       hearing?: false,
       last_audio_at: nil,
       audio_end_timer?: false,
@@ -163,7 +163,7 @@ defmodule Octoroom.Agent.Processors.OpenAILive do
     }
 
     case ctx do
-      %{runner: runner} when is_pid(runner) and is_nil(state.send) ->
+      %{runner: runner} when is_pid(runner) and is_nil(data.send) ->
         transport_mod = transport_module(transport)
 
         with {:ok, api_key} <- api_key(opts),
@@ -173,12 +173,12 @@ defmodule Octoroom.Agent.Processors.OpenAILive do
                  parent: runner,
                  setup: setup
                ) do
-          {:ok, %{state | socket: socket}}
+          {:ok, :connecting, %{data | socket: socket}}
         end
 
       _test ->
-        send_openai(state, {:connect, [transport: transport, setup: setup]})
-        {:ok, state}
+        send_openai(data, {:connect, [transport: transport, setup: setup]})
+        {:ok, :connecting, data}
     end
   end
 
@@ -193,77 +193,107 @@ defmodule Octoroom.Agent.Processors.OpenAILive do
       else: {:error, {:missing_env, "OPENAI_API_KEY"}}
   end
 
+  @impl true
+  def state_enter(_old, :connecting, data) do
+    {:keep_state,
+     %{
+       data
+       | input_muted?: false,
+         hearing?: false,
+         audio_end_timer?: false,
+         assistant_idle_timer?: false,
+         user_idle_timer?: false,
+         in_resample: nil,
+         out_resample: nil,
+         pending_tool_calls: MapSet.new()
+     },
+     [
+       {:cancel_timer, :initial_say},
+       {:cancel_timer, :initial_prompt},
+       {:cancel_timer, :audio_end},
+       {:cancel_timer, :assistant_idle},
+       {:cancel_timer, :user_idle}
+     ]}
+  end
+
+  def state_enter(_old, :paused, data) do
+    {:keep_state,
+     %{
+       data
+       | hearing?: false,
+         assistant_idle_timer?: false,
+         user_idle_timer?: false
+     }, [{:cancel_timer, :assistant_idle}, {:cancel_timer, :user_idle}]}
+  end
+
+  def state_enter(_old, _new, _data), do: :keep_state_and_data
+
   # -- Frames from the agent --
 
   @impl true
-  def handle_frame(
+  def handle_event(
         %Frames.InputAudio{audio: audio, sample_rate: rate},
-        :downstream,
-        %{transport: :webrtc} = state
+        state,
+        %{transport: :webrtc} = data
       ) do
     # WebRTC paces Opus RTP (with silence when idle) directly; audio can flow
     # as soon as the peer is up, including to wake a speech-policy session.
-    if state.session_started? or state.socket != nil do
-      send_openai(state, {:audio, audio, sample_rate: rate})
+    if ready?(state) or state == :paused or data.socket != nil do
+      send_openai(data, {:audio, audio, sample_rate: rate})
     end
 
-    {[], %{state | last_audio_at: now()}}
+    {:keep_state, %{data | last_audio_at: now()}}
   end
 
-  def handle_frame(%Frames.InputAudio{audio: audio, sample_rate: rate}, :downstream, state) do
-    state =
-      if state.session_started? do
-        state =
-          if state.input_muted? do
-            send_openai(state, :unmute)
-            %{state | input_muted?: false}
+  def handle_event(%Frames.InputAudio{audio: audio, sample_rate: rate}, state, data) do
+    data =
+      if ready?(state) do
+        data =
+          if data.input_muted? do
+            send_openai(data, :unmute)
+            %{data | input_muted?: false}
           else
-            state
+            data
           end
 
-        {pcm, resample} = PCM16.resample_stream(audio, rate, state.sample_rate, state.in_resample)
-        if pcm != <<>>, do: send_openai(state, {:audio, pcm})
-        %{state | in_resample: resample}
+        {pcm, resample} = PCM16.resample_stream(audio, rate, data.sample_rate, data.in_resample)
+        if pcm != <<>>, do: send_openai(data, {:audio, pcm})
+        %{data | in_resample: resample}
       else
-        state
+        data
       end
 
-    state = %{state | last_audio_at: now()}
+    data = %{data | last_audio_at: now()}
 
-    if state.audio_end_timer?,
-      do: {[], state},
-      else: {[{:timer, :audio_end, @audio_end_ms}], %{state | audio_end_timer?: true}}
+    if data.audio_end_timer?,
+      do: {:keep_state, data},
+      else: {:keep_state, %{data | audio_end_timer?: true}, [{:timer, :audio_end, @audio_end_ms}]}
   end
 
-  def handle_frame(%Frames.Start{} = frame, :downstream, state) do
-    state = %{state | started?: true}
-    {[{:push, frame, :downstream} | initial_timer(state)], state}
+  def handle_event(%Frames.Start{} = frame, state, data) do
+    data = %{data | started?: true}
+    {:keep_state, data, [{:push, frame, :downstream} | initial_timer(state, data)]}
   end
 
-  def handle_frame(%Frames.Interruption{} = frame, :downstream, state) do
-    state =
-      if state.generating? do
-        state |> emit_response_stop(:interrupted) |> commit_assistant(:interrupted)
-      else
-        state
-      end
+  def handle_event(%Frames.Interruption{} = frame, {:ready, :generating}, data) do
+    data =
+      data
+      |> emit_response_stop(:interrupted)
+      |> commit_assistant(:interrupted)
+      |> Map.put(:last_output_at, now())
 
-    {timers, state} =
-      if state.generating? do
-        state = %{state | generating?: false, discard?: true, last_output_at: now()}
-        ensure_assistant_idle_timer(state)
-      else
-        {[], state}
-      end
-
-    {[{:push, frame, :downstream} | timers], state}
+    {timers, data} = ensure_assistant_idle_timer(data)
+    {:next_state, {:ready, :discarding}, data, [{:push, frame, :downstream} | timers]}
   end
+
+  def handle_event(%Frames.Interruption{} = frame, _state, data),
+    do: {:keep_state, data, [{:push, frame, :downstream}]}
 
   # A typed turn: who said it, for the model and for tools.
-  def handle_frame(%Frames.Transcription{text: text} = frame, :downstream, state)
+  def handle_event(%Frames.Transcription{text: text} = frame, state, data)
       when is_binary(text) do
     message = if frame.speaker, do: "[#{frame.speaker}] #{text}", else: text
-    send_openai(state, {:commentary, message})
+    send_openai(data, {:commentary, message})
 
     extra =
       Map.reject(%{speaker: frame.speaker, source: frame.source}, fn {_k, v} -> is_nil(v) end)
@@ -279,368 +309,365 @@ defmodule Octoroom.Agent.Processors.OpenAILive do
       typed?: true
     }
 
-    state =
-      state
-      |> Map.merge(%{discard?: false, user_turn: user_turn})
+    data =
+      data
+      |> Map.put(:user_turn, user_turn)
       |> ConversationEvents.commit(:user, :completed)
       |> ConversationEvents.replace(:user, text)
       |> ConversationEvents.commit(:user, :completed, extra)
 
-    {[], state}
+    maybe_clear_discard(state, data, [])
   end
 
-  def handle_frame(%Frames.Prompt{text: text}, :downstream, state) do
-    send_openai(state, {:commentary, "[From the app, not said by anyone on the call] " <> text})
-    {[{:notify, {:status, "Thinking"}}], %{state | discard?: false}}
+  def handle_event(%Frames.Prompt{text: text}, state, data) do
+    send_openai(data, {:commentary, "[From the app, not said by anyone on the call] " <> text})
+    maybe_clear_discard(state, data, [{:notify, {:status, "Thinking"}}])
   end
 
-  def handle_frame(%Frames.LLMText{text: text}, :downstream, state) do
+  def handle_event(%Frames.LLMText{text: text}, state, data) do
     send_openai(
-      state,
+      data,
       {:commentary, "[From the app] Say this, word for word, and nothing else: " <> inspect(text)}
     )
 
-    {[], %{state | discard?: false}}
+    maybe_clear_discard(state, data, [])
   end
 
-  def handle_frame(%module{}, :downstream, state)
+  def handle_event(%module{}, _state, _data)
       when module in [
              Frames.LLMResponseStart,
              Frames.LLMResponseEnd,
              Frames.InputImage,
              Frames.VideoInactive
            ],
-      do: {[], state}
-
-  def handle_frame(frame, direction, state), do: {[{:push, frame, direction}], state}
+      do: :keep_state_and_data
 
   # -- Timers --
 
-  @impl true
-  def handle_timer(:initial_say, %{sent_initial?: false} = state) do
+  def handle_event({:timer, :initial_say}, {:ready, _}, %{sent_initial?: false} = data) do
     send_openai(
-      state,
+      data,
       {:commentary,
-       "[From the app] Say this, word for word, and nothing else: " <> inspect(state.initial_say)}
+       "[From the app] Say this, word for word, and nothing else: " <> inspect(data.initial_say)}
     )
 
-    {[], %{state | sent_initial?: true}}
+    {:keep_state, %{data | sent_initial?: true}}
   end
 
-  def handle_timer(:initial_prompt, %{sent_initial?: false} = state) do
-    send_openai(state, {:commentary, state.initial_prompt})
-    {[], %{state | sent_initial?: true}}
+  def handle_event({:timer, :initial_prompt}, {:ready, _}, %{sent_initial?: false} = data) do
+    send_openai(data, {:commentary, data.initial_prompt})
+    {:keep_state, %{data | sent_initial?: true}}
   end
 
-  def handle_timer(:audio_end, state) do
-    case @audio_end_ms - (now() - state.last_audio_at) do
+  def handle_event({:timer, :audio_end}, state, data) do
+    case @audio_end_ms - (now() - data.last_audio_at) do
       left when left > 0 ->
-        {[{:timer, :audio_end, left}], state}
+        {:keep_state, data, [{:timer, :audio_end, left}]}
 
       _quiet ->
-        state =
-          if state.session_started? and not state.input_muted? do
-            send_openai(state, :mute)
-            %{state | input_muted?: true}
+        data =
+          if ready?(state) and not data.input_muted? do
+            send_openai(data, :mute)
+            %{data | input_muted?: true}
           else
-            state
+            data
           end
 
-        {[], %{state | audio_end_timer?: false}}
+        {:keep_state, %{data | audio_end_timer?: false}}
     end
   end
 
-  def handle_timer(:assistant_idle, %{last_output_at: nil} = state),
-    do: {[], %{state | assistant_idle_timer?: false}}
+  def handle_event({:timer, :assistant_idle}, _state, %{last_output_at: nil} = data),
+    do: {:keep_state, %{data | assistant_idle_timer?: false}}
 
-  def handle_timer(:assistant_idle, state) do
-    case @assistant_idle_ms - (now() - state.last_output_at) do
+  def handle_event({:timer, :assistant_idle}, state, data) do
+    case @assistant_idle_ms - (now() - data.last_output_at) do
       left when left > 0 ->
-        {[{:timer, :assistant_idle, left}], state}
+        {:keep_state, data, [{:timer, :assistant_idle, left}]}
 
       _idle ->
-        finish_assistant_turn(%{state | assistant_idle_timer?: false})
+        finish_assistant_turn(state, %{data | assistant_idle_timer?: false})
     end
   end
 
-  def handle_timer(:user_idle, %{last_user_transcript_at: nil} = state),
-    do: {[], %{state | user_idle_timer?: false}}
+  def handle_event({:timer, :user_idle}, _state, %{last_user_transcript_at: nil} = data),
+    do: {:keep_state, %{data | user_idle_timer?: false}}
 
-  def handle_timer(:user_idle, state) do
-    case @user_idle_ms - (now() - state.last_user_transcript_at) do
+  def handle_event({:timer, :user_idle}, _state, data) do
+    case @user_idle_ms - (now() - data.last_user_transcript_at) do
       left when left > 0 ->
-        {[{:timer, :user_idle, left}], state}
+        {:keep_state, data, [{:timer, :user_idle, left}]}
 
       _idle ->
-        state =
-          state
+        data =
+          data
           |> ConversationEvents.commit(:user, :completed)
           |> Map.merge(%{hearing?: false, user_idle_timer?: false})
 
-        {[], state}
+        {:keep_state, data}
     end
   end
-
-  def handle_timer(_key, state), do: {[], state}
 
   # -- From the model, and tool results --
 
-  @impl true
-  def handle_info({:openai_live_socket, event}, state), do: event(event, state)
+  def handle_event({:info, {:openai_live_socket, event}}, state, data),
+    do: event(event, state, data)
 
-  def handle_info({:octoroom_agent_speaker, speaker}, state),
-    do: {[], %{state | context: Map.put(state.context, :speaker, speaker)}}
+  def handle_event({:info, {:octoroom_agent_speaker, speaker}}, _state, data),
+    do: {:keep_state, %{data | context: Map.put(data.context, :speaker, speaker)}}
 
-  def handle_info({:octoroom_agent_frames, frames}, state),
-    do: {[], %{state | context: Map.put(state.context, :frames, frames)}}
+  def handle_event({:info, {:octoroom_agent_frames, frames}}, _state, data),
+    do: {:keep_state, %{data | context: Map.put(data.context, :frames, frames)}}
 
-  def handle_info({:octoroom_agent_async_tool_result, %{response: response} = result}, state) do
-    if is_pid(state.owner) do
-      send(state.owner, {:voice_pipeline, self(), {:tool_result, ToolResult.summary(result)}})
+  def handle_event(
+        {:info, {:octoroom_agent_async_tool_result, %{response: response} = result}},
+        state,
+        data
+      ) do
+    if is_pid(data.owner) do
+      send(data.owner, {:voice_pipeline, self(), {:tool_result, ToolResult.summary(result)}})
     end
 
-    send_openai(state, {:tool_output, result.call_id, response})
-    pending = MapSet.delete(state.pending_tool_calls, result.call_id)
-    if MapSet.size(pending) == 0, do: send_openai(state, :response_create)
     events = if result.event, do: [{:notify, {:control, result.event}}], else: []
-    {events, %{state | pending_tool_calls: pending}}
+
+    if ready?(state) and MapSet.member?(data.pending_tool_calls, result.call_id) do
+      send_openai(data, {:tool_output, result.call_id, response})
+      pending = MapSet.delete(data.pending_tool_calls, result.call_id)
+      if MapSet.size(pending) == 0, do: send_openai(data, :response_create)
+      {:keep_state, %{data | pending_tool_calls: pending}, events}
+    else
+      {:keep_state, data, events}
+    end
   end
 
-  def handle_info({:openai_live, kind, content, opts}, state)
+  def handle_event({:info, {:openai_live, kind, content, opts}}, _state, data)
       when kind in [:commentary, :thinking, :instructions] and is_binary(content) and
              is_list(opts) do
-    send_openai(state, {kind, content, opts})
-    {[], state}
+    send_openai(data, {kind, content, opts})
+    {:keep_state, data}
   end
 
-  def handle_info(_message, state), do: {[], state}
-
   @impl true
-  def terminate(_reason, %{socket: socket, transport: transport}) when is_pid(socket) do
+  def terminate(_reason, _state, %{socket: socket, transport: transport}) when is_pid(socket) do
     transport_module(transport).close(socket)
     :ok
   end
 
-  def terminate(_reason, _state), do: :ok
+  def terminate(_reason, _state, _data), do: :ok
 
   # -- Socket events --
 
-  defp event(:connected, state),
-    do: {[], %{state | session_started?: false, input_muted?: false}}
+  defp event(:connected, _state, data), do: {:next_state, :connecting, data}
 
-  defp event({:session_started, _session}, state) do
-    dur = if state.connect_started_at, do: max(now() - state.connect_started_at, 0)
-    emit_session(state, :started, if(dur, do: %{duration_ms: dur}, else: %{}))
-    state = %{state | session_started?: true, connect_started_at: nil}
-    {initial_timer(state), state}
+  defp event({:session_started, _session}, _state, data) do
+    dur = if data.connect_started_at, do: max(now() - data.connect_started_at, 0)
+    emit_session(data, :started, if(dur, do: %{duration_ms: dur}, else: %{}))
+    data = %{data | connect_started_at: nil}
+    {:next_state, {:ready, :idle}, data, initial_timer({:ready, :idle}, data)}
   end
 
-  defp event({:audio, _pcm, _rate}, %{discard?: true} = state) do
-    state = %{state | last_output_at: now()}
-    ensure_assistant_idle_timer(state)
+  defp event({:audio, _pcm, _rate}, {:ready, :discarding}, data) do
+    data = %{data | last_output_at: now()}
+    {timers, data} = ensure_assistant_idle_timer(data)
+    {:keep_state, data, timers}
   end
 
-  defp event({:audio, pcm, sample_rate: rate}, state) do
+  defp event({:audio, pcm, sample_rate: rate}, _state, data) do
     {out_pcm, resample} =
-      PCM16.resample_stream(pcm, rate, @output_sample_rate, state.out_resample)
+      PCM16.resample_stream(pcm, rate, @output_sample_rate, data.out_resample)
 
     ts = now()
 
-    state =
-      state
+    data =
+      data
       |> ConversationEvents.commit(:user, :completed)
       |> ensure_response_started(ts)
       |> record_response_audio(out_pcm, ts)
       |> Map.merge(%{
-        generating?: true,
         hearing?: false,
         out_resample: resample,
         last_output_at: ts
       })
 
-    {timers, state} = ensure_assistant_idle_timer(state)
+    {timers, data} = ensure_assistant_idle_timer(data)
 
-    if out_pcm == <<>> do
-      {timers, state}
-    else
-      frame = %Frames.OutputAudio{audio: out_pcm, sample_rate: @output_sample_rate}
-      {[{:push, frame, :downstream} | timers], state}
-    end
+    actions =
+      if out_pcm == <<>> do
+        timers
+      else
+        frame = %Frames.OutputAudio{audio: out_pcm, sample_rate: @output_sample_rate}
+        [{:push, frame, :downstream} | timers]
+      end
+
+    {:next_state, {:ready, :generating}, data, actions}
   end
 
-  defp event({:transcription, :user, text}, state) do
+  defp event({:transcription, :user, text}, state, data) do
     ts = now()
-    state = state |> ConversationEvents.append(:user, text) |> track_user_turn(text, ts)
+    data = data |> ConversationEvents.append(:user, text) |> track_user_turn(text, ts)
 
-    {notify, state} =
-      if String.trim(text) != "" and not state.hearing? and not state.generating?,
-        do: {[{:notify, :user_speaking}], %{state | hearing?: true}},
-        else: {[], state}
+    {notify, data} =
+      if String.trim(text) != "" and not data.hearing? and state != {:ready, :generating},
+        do: {[{:notify, :user_speaking}], %{data | hearing?: true}},
+        else: {[], data}
 
-    {timers, state} = ensure_user_idle_timer(%{state | last_user_transcript_at: ts})
-    {notify ++ timers, state}
+    {timers, data} = ensure_user_idle_timer(%{data | last_user_transcript_at: ts})
+    {:keep_state, data, notify ++ timers}
   end
 
-  defp event({:transcription, :assistant, _text}, %{discard?: true} = state) do
-    state = %{state | last_output_at: now()}
-    ensure_assistant_idle_timer(state)
+  defp event({:transcription, :assistant, _text}, {:ready, :discarding}, data) do
+    data = %{data | last_output_at: now()}
+    {timers, data} = ensure_assistant_idle_timer(data)
+    {:keep_state, data, timers}
   end
 
-  defp event({:transcription, :assistant, text}, state) do
+  defp event({:transcription, :assistant, text}, _state, data) do
     ts = now()
 
-    state =
-      state
+    data =
+      data
       |> ConversationEvents.commit(:user, :completed)
       |> ConversationEvents.append(:assistant, text)
       |> ensure_response_started(ts)
-      |> Map.merge(%{generating?: true, hearing?: false, last_output_at: ts})
+      |> Map.merge(%{hearing?: false, last_output_at: ts})
 
-    ensure_assistant_idle_timer(state)
+    {timers, data} = ensure_assistant_idle_timer(data)
+    {:next_state, {:ready, :generating}, data, timers}
   end
 
-  defp event({:tool_call, calls}, state) do
+  defp event({:tool_call, calls}, _state, data) do
     ids = for call <- calls, is_binary(call[:id]), do: call.id
-    pending = Enum.reduce(ids, state.pending_tool_calls, &MapSet.put(&2, &1))
-    ToolExecutor.run_async(calls, state.tools, state.context, reply_to: state.reply_to)
-    {[], %{state | generating?: true, pending_tool_calls: pending}}
+    pending = Enum.reduce(ids, data.pending_tool_calls, &MapSet.put(&2, &1))
+    ToolExecutor.run_async(calls, data.tools, data.context, reply_to: data.reply_to)
+    {:next_state, {:ready, :generating}, %{data | pending_tool_calls: pending}}
   end
 
-  defp event({:delegation_created, delegation}, state),
-    do: {[{:notify, {:delegation, delegation}}], state}
+  defp event({:delegation_created, delegation}, _state, _data),
+    do: {:keep_state_and_data, [{:notify, {:delegation, delegation}}]}
 
-  defp event({:session_paused, _frame}, state) do
+  defp event({:session_paused, _frame}, state, data) do
     Logger.debug("OpenAI Live session paused (standby)")
-    emit_session(state, :paused)
-    state = ConversationEvents.commit(state, :user, :completed)
+    emit_session(data, :paused)
+    data = ConversationEvents.commit(data, :user, :completed)
 
-    state =
-      if state.generating?,
-        do: state |> emit_response_stop(:ok) |> commit_assistant(:completed),
-        else: state
+    data =
+      if state == {:ready, :generating},
+        do: data |> emit_response_stop(:ok) |> commit_assistant(:completed),
+        else: %{data | response: nil}
 
-    {[{:notify, :session_paused}], %{state | generating?: false, hearing?: false}}
+    {:next_state, :paused, data, [{:notify, :session_paused}]}
   end
 
-  defp event({:session_resumed, _frame}, state) do
+  defp event({:session_resumed, _frame}, _state, data) do
     Logger.debug("OpenAI Live session resumed")
-    emit_session(state, :resumed)
-    {[{:notify, :session_resumed}], state}
+    emit_session(data, :resumed)
+    {:next_state, {:ready, :idle}, data, [{:notify, :session_resumed}]}
   end
 
-  defp event({:error, error}, state) do
+  defp event({:error, error}, _state, data) do
     Logger.warning("OpenAI Live error: #{inspect(error)}")
-    emit_session(state, :error, %{}, %{reason: error})
+    emit_session(data, :error, %{}, %{reason: error})
     frame = %Frames.Error{processor: __MODULE__, reason: error, fatal?: false}
-    {[{:push, frame, :upstream}], state}
+    {:keep_state, data, [{:push, frame, :upstream}]}
   end
 
-  defp event({:session_closed, reason, _frame}, state) do
+  defp event({:session_closed, reason, _frame}, state, data) do
     Logger.info("OpenAI Live session closed: #{inspect(reason)}")
-    emit_session(state, :closed, %{}, %{reason: reason})
-    state = ConversationEvents.commit(state, :user, :completed)
+    emit_session(data, :closed, %{}, %{reason: reason})
+    data = ConversationEvents.commit(data, :user, :completed)
 
-    state =
-      if state.generating?,
-        do: state |> emit_response_stop(:ok) |> commit_assistant(:completed),
-        else: state
+    data =
+      if state == {:ready, :generating},
+        do: data |> emit_response_stop(:ok) |> commit_assistant(:completed),
+        else: %{data | response: nil}
 
-    {[],
-     %{
-       state
-       | session_started?: false,
-         generating?: false,
-         discard?: false,
-         hearing?: false,
-         input_muted?: false
-     }}
+    {:next_state, :connecting, data}
   end
 
-  defp event({:decode_error, reason}, state) do
+  defp event({:decode_error, reason}, _state, _data) do
     Logger.warning("OpenAI Live decode error: #{inspect(reason)}")
-    {[], state}
+    :keep_state_and_data
   end
 
-  defp event({:disconnected, reason}, state) do
+  defp event({:disconnected, reason}, state, data) do
     Logger.warning("OpenAI Live disconnected: #{inspect(reason)}; reconnecting")
-    emit_session(state, :disconnected, %{}, %{reason: reason})
-    state = ConversationEvents.commit(state, :user, :failed)
+    emit_session(data, :disconnected, %{}, %{reason: reason})
+    data = ConversationEvents.commit(data, :user, :failed)
 
-    state =
-      if state.generating?,
-        do: state |> emit_response_stop(:error, reason) |> commit_assistant(:failed),
-        else: state
+    data =
+      if state == {:ready, :generating},
+        do: data |> emit_response_stop(:error, reason) |> commit_assistant(:failed),
+        else: %{data | response: nil}
 
-    {[{:notify, {:status, "Reconnecting"}}],
-     %{
-       state
-       | session_started?: false,
-         connect_started_at: now(),
-         generating?: false,
-         discard?: false,
-         hearing?: false,
-         input_muted?: false,
-         in_resample: nil,
-         out_resample: nil,
-         pending_tool_calls: MapSet.new()
-     }}
+    {:next_state, :connecting, %{data | connect_started_at: now()},
+     [{:notify, {:status, "Reconnecting"}}]}
   end
 
-  defp event(_event, state), do: {[], state}
+  defp event(_event, _state, _data), do: :keep_state_and_data
 
-  defp finish_assistant_turn(%{discard?: true} = state),
-    do: {[], %{state | discard?: false, generating?: false, response: nil}}
+  defp finish_assistant_turn({:ready, :discarding}, data),
+    do: {:next_state, {:ready, :idle}, %{data | response: nil}}
 
-  defp finish_assistant_turn(%{generating?: false} = state), do: {[], state}
+  defp finish_assistant_turn({:ready, :generating}, data) do
+    text = assistant_text(data)
+    data = data |> emit_response_stop(:ok) |> commit_assistant(:completed)
 
-  defp finish_assistant_turn(state) do
-    text = assistant_text(state)
-    state = state |> emit_response_stop(:ok) |> commit_assistant(:completed)
-    state = %{state | generating?: false}
-    {[{:push, %Frames.AssistantMessage{text: text}, :downstream}], state}
+    {:next_state, {:ready, :idle}, data,
+     [{:push, %Frames.AssistantMessage{text: text}, :downstream}]}
   end
 
-  defp ensure_assistant_idle_timer(%{assistant_idle_timer?: true} = state), do: {[], state}
+  defp finish_assistant_turn(_state, data), do: {:keep_state, data}
 
-  defp ensure_assistant_idle_timer(state),
-    do: {[{:timer, :assistant_idle, @assistant_idle_ms}], %{state | assistant_idle_timer?: true}}
+  defp ready?({:ready, _}), do: true
+  defp ready?(_), do: false
 
-  defp ensure_user_idle_timer(%{user_idle_timer?: true} = state), do: {[], state}
+  defp maybe_clear_discard({:ready, :discarding}, data, actions),
+    do: {:next_state, {:ready, :idle}, %{data | response: nil}, actions}
 
-  defp ensure_user_idle_timer(state),
-    do: {[{:timer, :user_idle, @user_idle_ms}], %{state | user_idle_timer?: true}}
+  defp maybe_clear_discard(_state, data, actions),
+    do: {:keep_state, data, actions}
 
-  defp assistant_text(state) do
-    case get_in(state, [:conversation_events, :pending, :assistant]) do
+  defp ensure_assistant_idle_timer(%{assistant_idle_timer?: true} = data), do: {[], data}
+
+  defp ensure_assistant_idle_timer(data),
+    do: {[{:timer, :assistant_idle, @assistant_idle_ms}], %{data | assistant_idle_timer?: true}}
+
+  defp ensure_user_idle_timer(%{user_idle_timer?: true} = data), do: {[], data}
+
+  defp ensure_user_idle_timer(data),
+    do: {[{:timer, :user_idle, @user_idle_ms}], %{data | user_idle_timer?: true}}
+
+  defp assistant_text(data) do
+    case get_in(data, [:conversation_events, :pending, :assistant]) do
       text when is_binary(text) -> text
       _ -> ""
     end
   end
 
-  defp commit_assistant(state, status) do
-    ConversationEvents.commit(state, :assistant, status)
+  defp commit_assistant(data, status) do
+    ConversationEvents.commit(data, :assistant, status)
   end
 
-  defp initial_timer(%{sent_initial?: false, started?: true, session_started?: true} = s)
+  defp initial_timer({:ready, _}, %{sent_initial?: false, started?: true} = s)
        when is_binary(s.initial_say) and s.initial_say != "",
        do: [{:timer, :initial_say, @initial_prompt_delay_ms}]
 
-  defp initial_timer(%{sent_initial?: false, started?: true, session_started?: true} = s)
+  defp initial_timer({:ready, _}, %{sent_initial?: false, started?: true} = s)
        when is_binary(s.initial_prompt) and s.initial_prompt != "",
        do: [{:timer, :initial_prompt, @initial_prompt_delay_ms}]
 
-  defp initial_timer(_state), do: []
+  defp initial_timer(_state, _data), do: []
 
   defp now, do: System.monotonic_time(:millisecond)
 
   # -- Telemetry --
 
-  defp track_user_turn(state, text, ts) do
+  defp track_user_turn(data, text, ts) do
     if String.trim(text || "") == "" do
-      state
+      data
     else
       user_turn =
-        case state.user_turn do
+        case data.user_turn do
           %{typed?: false} = ut ->
             %{ut | last_at: ts, text: ut.text <> text}
 
@@ -648,14 +675,14 @@ defmodule Octoroom.Agent.Processors.OpenAILive do
             %{started_at: ts, last_at: ts, text: text, speaker: nil, source: nil, typed?: false}
         end
 
-      %{state | user_turn: user_turn}
+      %{data | user_turn: user_turn}
     end
   end
 
-  defp ensure_response_started(%{response: %{} = _} = state, _ts), do: state
+  defp ensure_response_started(%{response: %{} = _} = data, _ts), do: data
 
-  defp ensure_response_started(state, ts) do
-    user = state.user_turn
+  defp ensure_response_started(data, ts) do
+    user = data.user_turn
 
     response = %{
       started_at: ts,
@@ -673,15 +700,15 @@ defmodule Octoroom.Agent.Processors.OpenAILive do
     :telemetry.execute(
       [:octoroom_agent, :live, :response, :start],
       %{system_time: System.system_time(), monotonic_time: System.monotonic_time()},
-      live_meta(state, %{speaker: response.speaker, typed: response.typed?})
+      live_meta(data, %{speaker: response.speaker, typed: response.typed?})
     )
 
-    %{state | response: response, user_turn: nil}
+    %{data | response: response, user_turn: nil}
   end
 
-  defp record_response_audio(state, <<>>, _ts), do: state
+  defp record_response_audio(data, <<>>, _ts), do: data
 
-  defp record_response_audio(%{response: r} = state, pcm, ts) do
+  defp record_response_audio(%{response: r} = data, pcm, ts) do
     first_audio_at =
       if r.first_audio_at == nil do
         latency_ms = if r.user_last_at, do: max(ts - r.user_last_at, 0)
@@ -695,7 +722,7 @@ defmodule Octoroom.Agent.Processors.OpenAILive do
         :telemetry.execute(
           [:octoroom_agent, :live, :response, :first_audio],
           measurements,
-          live_meta(state, %{speaker: r.speaker, typed: r.typed?})
+          live_meta(data, %{speaker: r.speaker, typed: r.typed?})
         )
 
         ts
@@ -704,7 +731,7 @@ defmodule Octoroom.Agent.Processors.OpenAILive do
       end
 
     %{
-      state
+      data
       | response: %{
           r
           | first_audio_at: first_audio_at,
@@ -714,11 +741,11 @@ defmodule Octoroom.Agent.Processors.OpenAILive do
     }
   end
 
-  defp emit_response_stop(state, status, reason \\ nil)
-  defp emit_response_stop(%{response: nil} = state, _status, _reason), do: state
+  defp emit_response_stop(data, status, reason \\ nil)
+  defp emit_response_stop(%{response: nil} = data, _status, _reason), do: data
 
-  defp emit_response_stop(%{response: r} = state, status, reason) do
-    ended_at = state.last_output_at || now()
+  defp emit_response_stop(%{response: r} = data, status, reason) do
+    ended_at = data.last_output_at || now()
     duration_ms = max(ended_at - r.started_at, 0)
     duration = System.convert_time_unit(duration_ms, :millisecond, :native)
 
@@ -747,37 +774,37 @@ defmodule Octoroom.Agent.Processors.OpenAILive do
         input: r.source,
         typed: r.typed?,
         user_text: if(r.user_text not in [nil, ""], do: r.user_text),
-        assistant_text: assistant_text(state)
+        assistant_text: assistant_text(data)
       }
       |> then(fn m -> if reason, do: Map.put(m, :reason, reason), else: m end)
 
     :telemetry.execute(
       [:octoroom_agent, :live, :response, :stop],
       measurements,
-      live_meta(state, extra)
+      live_meta(data, extra)
     )
 
-    %{state | response: nil}
+    %{data | response: nil}
   end
 
-  defp emit_session(state, event, measurements \\ %{}, extra \\ %{}) do
+  defp emit_session(data, event, measurements \\ %{}, extra \\ %{}) do
     :telemetry.execute(
       [:octoroom_agent, :live, :session],
       Map.merge(
         %{system_time: System.system_time(), monotonic_time: System.monotonic_time()},
         measurements
       ),
-      live_meta(state, Map.put(extra, :event, event))
+      live_meta(data, Map.put(extra, :event, event))
     )
   end
 
-  defp live_meta(state, extra) do
-    state.telemetry
+  defp live_meta(data, extra) do
+    data.telemetry
     |> Map.merge(%{
       provider: :openai,
-      model: state.model,
-      voice: state.voice,
-      transport: state.transport
+      model: data.model,
+      voice: data.voice,
+      transport: data.transport
     })
     |> Map.merge(extra)
   end
