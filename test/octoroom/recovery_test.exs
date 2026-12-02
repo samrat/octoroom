@@ -434,4 +434,20 @@ defmodule Octoroom.RecoveryTest do
     assert_receive {:telemetry, [:octoroom, :participant, :resume], _, %{kind: :adopt}}
     assert_receive {:telemetry, [:octoroom, :room, :recovered], %{ghosts: 1}, _}, 1_000
   end
+
+  test "a recovering room stays alive during grace if the only resumed participant leaves", ctx do
+    {alice, bob} = call(ctx)
+    kill_room(ctx)
+
+    alice2 = Client.resume("alice", GroupRoom, ctx.room_id, alice.resume, ctx.opts)
+    ref = Process.monitor(alice2.server)
+    Process.exit(alice2.pid, {:shutdown, :left})
+
+    # Still within recovery grace period: room must wait for bob instead of stopping.
+    refute_receive {:DOWN, ^ref, :process, _, _}, 80
+
+    bob2 = Client.resume("bob", GroupRoom, ctx.room_id, bob.resume, ctx.opts)
+    assert bob2.server == alice2.server
+    assert bob2.reply.resumed
+  end
 end

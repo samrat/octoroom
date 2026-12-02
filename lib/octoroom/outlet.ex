@@ -107,7 +107,8 @@ defmodule Octoroom.Outlet do
        buffer: <<>>,
        queue: :queue.new(),
        queued: 0,
-       next: nil,
+       # Audio pacer clock: `:stopped` or `{:pacing, timer_ref, next_ms}`.
+       pacer: :stopped,
        live: false,
        sent: 0,
        dropped: 0,
@@ -120,7 +121,7 @@ defmodule Octoroom.Outlet do
     {frames, buffer} = split(state.buffer <> pcm, [])
     queue = Enum.reduce(frames, state.queue, &:queue.in/2)
     state = %{state | buffer: buffer, queue: queue, queued: state.queued + length(frames)}
-    {:noreply, if(state.next == nil and state.queued > 0, do: tick(state), else: state)}
+    {:noreply, if(state.pacer == :stopped and state.queued > 0, do: tick(state), else: state)}
   end
 
   def handle_cast({:play, _pcm}, state), do: {:noreply, state}
@@ -139,7 +140,9 @@ defmodule Octoroom.Outlet do
   @impl true
   def handle_call(:flush, _from, state) do
     dropped_ms = state.queued * @frame_ms + div(byte_size(state.buffer) * @frame_ms, @frame_bytes)
-    {:reply, dropped_ms, %{state | buffer: <<>>, queue: :queue.new(), queued: 0}}
+    state = stop_pacer(state)
+
+    {:reply, dropped_ms, %{state | buffer: <<>>, queue: :queue.new(), queued: 0, spurt: true}}
   end
 
   def handle_call(:stats, _from, state) do
@@ -156,7 +159,8 @@ defmodule Octoroom.Outlet do
   end
 
   @impl true
-  def handle_info({:timeout, _ref, :tick}, state), do: {:noreply, tick(state)}
+  def handle_info({:timeout, ref, :tick}, %{pacer: {:pacing, ref, _next}} = state),
+    do: {:noreply, tick(state)}
 
   # Cloudflare forgets a pushed track that has sent nothing for a while
   # (pulls of it fail with `not_found_track_error`, packets or not), while
@@ -176,9 +180,9 @@ defmodule Octoroom.Outlet do
   def handle_info({:octoroom_sink, sink}, state) do
     state = %{state | sink: sink}
 
-    if state.live or state.next != nil,
+    if state.live or state.pacer != :stopped,
       do: {:noreply, state},
-      else: {:noreply, %{send_frame(state, @silence) | spurt: true}}
+      else: {:noreply, send_keepalive_silence(state)}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
@@ -223,18 +227,39 @@ defmodule Octoroom.Outlet do
   defp tick(state) do
     case :queue.out(state.queue) do
       {:empty, _} ->
-        underruns = if state.next, do: state.underruns + 1, else: state.underruns
-        %{state | next: nil, underruns: underruns, spurt: true}
+        underruns =
+          if match?({:pacing, _, _}, state.pacer),
+            do: state.underruns + 1,
+            else: state.underruns
+
+        %{state | pacer: :stopped, underruns: underruns, spurt: true}
 
       {{:value, frame}, queue} ->
         state = %{state | queue: queue, queued: state.queued - 1} |> send_frame(frame)
         now = System.monotonic_time(:millisecond)
-        next = if state.next, do: state.next + @frame_ms, else: now + @frame_ms
+
+        next =
+          case state.pacer do
+            {:pacing, _ref, prev} -> prev + @frame_ms
+            :stopped -> now + @frame_ms
+          end
+
         next = if next < now - @max_lag_ms, do: now + @frame_ms, else: next
-        :erlang.start_timer(next, self(), :tick, abs: true)
-        %{state | next: next}
+        timer_ref = :erlang.start_timer(next, self(), :tick, abs: true)
+        %{state | pacer: {:pacing, timer_ref, next}}
     end
   end
+
+  defp stop_pacer(%{pacer: {:pacing, timer_ref, _next}} = state) do
+    :erlang.cancel_timer(timer_ref, async: true, info: false)
+    %{state | pacer: :stopped}
+  end
+
+  defp stop_pacer(state), do: state
+
+  # The initial keepalive silence makes the track live without consuming the
+  # talkspurt marker for the worker's first real speech.
+  defp send_keepalive_silence(state), do: %{send_frame(state, @silence) | spurt: true}
 
   defp send_frame(%{sink: nil} = state, _frame), do: %{state | dropped: state.dropped + 1}
 

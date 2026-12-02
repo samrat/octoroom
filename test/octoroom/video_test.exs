@@ -272,5 +272,38 @@ defmodule Octoroom.VideoTest do
       [a, _] = Octoroom.Room.state(ctx.room_id).participants
       assert Map.keys(a.tracks) |> Enum.sort() == ["camera", "mic"]
     end
+
+    test "rejects a duplicate publish_tracks while the first push for that source is in flight",
+         ctx do
+      alice = join(ctx, "alice") |> then(&publish(ctx, &1, %{"mic" => "0"}))
+
+      tag1 = make_ref()
+      Octoroom.Room.Server.publish_tracks(alice.server, alice.id, ["camera"], tag1)
+
+      assert_receive {:client, "alice",
+                      {:octoroom_signal, :push, %{op_id: op_id, sources: ["camera"]}}}
+
+      # While op_id is awaiting push_offer, a second request for "camera" is refused.
+      tag2 = make_ref()
+      Octoroom.Room.Server.publish_tracks(alice.server, alice.id, ["camera"], tag2)
+
+      assert_receive {:client, "alice",
+                      {:octoroom_signal, :reply, ^tag2, {:error, :already_published}}}
+
+      # Completing the original push still works.
+      offer_tag = make_ref()
+
+      Octoroom.Room.Server.push_offer(
+        alice.server,
+        alice.id,
+        op_id,
+        "offer",
+        %{"camera" => "1"},
+        offer_tag
+      )
+
+      assert_receive {:client, "alice", {:octoroom_signal, :reply, ^offer_tag, {:ok, %{sdp: _}}}}
+      assert_receive {:client, "alice", {:octoroom_signal, :reply, ^tag1, {:ok, %{}}}}
+    end
   end
 end

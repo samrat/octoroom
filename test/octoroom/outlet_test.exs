@@ -100,6 +100,28 @@ defmodule Octoroom.OutletTest do
     assert %{queued_ms: 0} = Outlet.stats(ctx.room_id, "out")
   end
 
+  test "flush stops the pacer without counting an underrun and restarts talkspurt", ctx do
+    connect(ctx)
+    Outlet.play(ctx.room_id, "out", frames(10))
+    assert_receive {:outlet_spurt, "out", _}
+    assert_receive {:octoroom_pcm, _}
+
+    assert Outlet.flush(ctx.room_id, "out") > 0
+    Process.sleep(40)
+    assert %{underruns: 0, queued_ms: 0} = Outlet.stats(ctx.room_id, "out")
+
+    # Playing right after a flush starts a new talkspurt.
+    Outlet.play(ctx.room_id, "out", frames(1))
+    assert_receive {:outlet_spurt, "out", _}
+    assert_receive {:octoroom_pcm, _}
+  end
+
+  test "play then flush before sink still sends keepalive silence when sink connects", ctx do
+    Outlet.play(ctx.room_id, "out", frames(3))
+    assert Outlet.flush(ctx.room_id, "out") >= 0
+    connect(ctx)
+  end
+
   test "drops audio that comes due before it has a sink", ctx do
     Outlet.play(ctx.room_id, "out", frames(3))
     Process.sleep(80)

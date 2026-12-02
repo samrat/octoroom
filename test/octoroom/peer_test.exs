@@ -60,6 +60,20 @@ defmodule Octoroom.PeerTest do
     # Nothing was pulled (the fake has no such live track), so nothing to close.
     assert_receive {:peer_result, "w", ^peer, {:pull_failed, "mic", "empty_track_error"}}
     refute_receive {:cloudflare, :close_tracks, _}, 50
+
+    # A failed cancelled pull must not poison a subsequent retry for the same input.
+    {:ok, live_session} = Octoroom.Cloudflare.new_session(ctx.cf)
+
+    {:ok, _} =
+      Octoroom.Cloudflare.push_tracks(ctx.cf, live_session, "offer", [
+        %{mid: "0", track_name: "mic"}
+      ])
+
+    FakeCloudflare.ingest(ctx.cf.fake, live_session, "0", <<1, 2>>)
+
+    Peer.pull(peer, "mic", %{session_id: live_session, track_name: "mic"}, self())
+    assert_receive {:peer_result, "w", ^peer, {:pulled, "mic"}}
+    refute_receive {:cloudflare, :close_tracks, _}, 50
   end
 
   test "stops with a clear error when the connection doesn't come up", ctx do

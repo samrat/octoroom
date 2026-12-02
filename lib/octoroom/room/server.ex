@@ -307,8 +307,8 @@ defmodule Octoroom.Room.Server do
       # nothing at Cloudflare changed, so only the channel is replaced.
       %{} = p ->
         if p.monitor, do: Process.demonitor(p.monitor, [:flush])
-        cancel(p.disconnected)
-        p = %{p | pid: pid, monitor: Process.monitor(pid), disconnected: nil}
+        p = cancel_disconnect(p)
+        p = %{p | pid: pid, monitor: Process.monitor(pid)}
         state = put_p(state, p)
 
         :telemetry.execute(
@@ -582,12 +582,18 @@ defmodule Octoroom.Room.Server do
       queued =
         for {:push, srcs, _} <- p.requests, src <- srcs, do: src
 
+      in_flight =
+        case p.op do
+          %{kind: :push, sources: srcs} -> srcs
+          _ -> []
+        end
+
       result =
         cond do
           p.media != :live ->
             {:error, :not_connected}
 
-          Enum.any?(sources, &(Map.has_key?(p.tracks, &1) or &1 in queued)) ->
+          Enum.any?(sources, &(Map.has_key?(p.tracks, &1) or &1 in queued or &1 in in_flight)) ->
             {:error, :already_published}
 
           true ->
@@ -753,7 +759,10 @@ defmodule Octoroom.Room.Server do
     end
   end
 
-  def handle_info(:retry, state), do: {:noreply, reconcile(%{state | retry: nil})}
+  def handle_info({:retry, ref}, %{retry: {ref, _at, _timer}} = state),
+    do: {:noreply, reconcile(%{state | retry: nil})}
+
+  def handle_info({:retry, _ref}, state), do: {:noreply, state}
 
   def handle_info({:pull_ready, id, ref}, state) do
     case state.participants[id] do
@@ -767,7 +776,7 @@ defmodule Octoroom.Room.Server do
 
   def handle_info({:disconnect_expired, id, ref}, state) do
     case state.participants[id] do
-      %{disconnected: ^ref} -> remove(state, id, :left)
+      %{disconnected: {^ref, _timer}} -> remove(state, id, :left)
       _ -> {:noreply, state}
     end
   end
@@ -778,7 +787,11 @@ defmodule Octoroom.Room.Server do
       room_id: state.id
     })
 
-    {:noreply, reconcile(%{state | recovering: nil, ghosts: %{}})}
+    state = %{state | recovering: nil, ghosts: %{}}
+
+    if map_size(state.participants) == 0,
+      do: {:stop, :normal, state},
+      else: {:noreply, reconcile(state)}
   end
 
   def handle_info(:heartbeat, state) do
@@ -950,26 +963,39 @@ defmodule Octoroom.Room.Server do
     {:noreply, put_p(state, %{p | prepared_session: nil})}
   end
 
-  defp handle_result(state, p, :publish, {:ok, session, answer}) do
-    reply(p, p.publish_tag, {:ok, %{sdp: answer}})
+  defp handle_result(state, %{media: :publishing} = p, :publish, {:ok, session, answer}) do
+    if p.pid == nil do
+      # Client disconnected before receiving the SDP answer; trigger republish on rejoin.
+      p = %{
+        p
+        | session_id: session,
+          media: :publish_lost,
+          publish_tag: nil,
+          publishing: %{}
+      }
 
-    tracks =
-      Map.new(p.publishing, fn {source, mid} ->
-        {source, %{status: :pending, mid: mid, muted: false}}
-      end)
+      {:noreply, put_p(state, p)}
+    else
+      reply(p, p.publish_tag, {:ok, %{sdp: answer}})
 
-    p = %{
-      p
-      | session_id: session,
-        media: :pending,
-        publish_tag: nil,
-        publishing: %{},
-        tracks: tracks,
-        timeline: Map.put(p.timeline, :published, now_ms())
-    }
+      tracks =
+        Map.new(p.publishing, fn {source, mid} ->
+          {source, %{status: :pending, mid: mid, muted: false}}
+        end)
 
-    signal(p, :resume, resume_data(p))
-    {:noreply, put_p(state, p)}
+      p = %{
+        p
+        | session_id: session,
+          media: :pending,
+          publish_tag: nil,
+          publishing: %{},
+          tracks: tracks,
+          timeline: Map.put(p.timeline, :published, now_ms())
+      }
+
+      signal(p, :resume, resume_data(p))
+      {:noreply, put_p(state, p)}
+    end
   end
 
   defp handle_result(state, %{media: :adopting} = p, :adopt, {:ok, %{tracks: tracks}}) do
@@ -1031,7 +1057,7 @@ defmodule Octoroom.Room.Server do
   defp handle_result(state, %{media: :adopting} = p, :adopt, {:error, reason}),
     do: kick(state, p, {:resume_failed, reason})
 
-  defp handle_result(state, p, :publish, {:error, reason}) do
+  defp handle_result(state, %{media: :publishing} = p, :publish, {:error, reason}) do
     Logger.warning("Octoroom publish failed for #{p.id}: #{inspect(reason)}")
     reply(p, p.publish_tag, {:error, reason})
 
@@ -1046,7 +1072,12 @@ defmodule Octoroom.Room.Server do
      })}
   end
 
-  defp handle_result(state, %{op: %{id: op_id} = op} = p, {:pushed, op_id}, result) do
+  defp handle_result(
+         state,
+         %{op: %{id: op_id, kind: :push, stage: :pushing} = op} = p,
+         {:pushed, op_id},
+         result
+       ) do
     case result do
       {:ok, %{sdp: answer}} ->
         reply(p, op.tag, {:ok, %{sdp: answer}})
@@ -1068,7 +1099,12 @@ defmodule Octoroom.Room.Server do
     end
   end
 
-  defp handle_result(state, %{op: %{id: op_id} = op} = p, {:pulled, op_id}, result) do
+  defp handle_result(
+         state,
+         %{op: %{id: op_id, kind: :pull, stage: :pulling} = op} = p,
+         {:pulled, op_id},
+         result
+       ) do
     case result do
       {:ok, %{tracks: pulled} = resp} ->
         by_source =
@@ -1124,7 +1160,12 @@ defmodule Octoroom.Room.Server do
     end
   end
 
-  defp handle_result(state, %{op: %{id: op_id}} = p, {:renegotiated, op_id}, result) do
+  defp handle_result(
+         state,
+         %{op: %{id: op_id, kind: :pull, stage: :renegotiating}} = p,
+         {:renegotiated, op_id},
+         result
+       ) do
     case result do
       :ok ->
         reply(p, p.op.tag, {:ok, %{}})
@@ -1136,7 +1177,12 @@ defmodule Octoroom.Room.Server do
     end
   end
 
-  defp handle_result(state, %{op: %{id: op_id} = op} = p, {:closed, op_id}, result) do
+  defp handle_result(
+         state,
+         %{op: %{id: op_id, kind: :close, stage: :closing} = op} = p,
+         {:closed, op_id},
+         result
+       ) do
     case result do
       {:ok, %{sdp: answer}} ->
         reply(p, op.tag, {:ok, %{sdp: answer}})
@@ -1491,18 +1537,38 @@ defmodule Octoroom.Room.Server do
     end
   end
 
-  defp schedule_retry(%{retry: nil} = state) do
+  defp schedule_retry(state) do
     retry_at = for {_, %{count: n, at: at}} <- state.failures, n < @max_failures, do: at
 
-    if retry_at == [] do
-      state
-    else
-      delay = max(Enum.min(retry_at) - System.monotonic_time(:millisecond), 0)
-      %{state | retry: Process.send_after(self(), :retry, delay)}
+    case {retry_at, state.retry} do
+      {[], nil} ->
+        state
+
+      {[], {_ref, _at, timer}} ->
+        cancel(timer)
+        %{state | retry: nil}
+
+      {times, nil} ->
+        arm_retry(state, Enum.min(times))
+
+      {times, {_ref, scheduled_at, timer}} ->
+        earliest = Enum.min(times)
+
+        if earliest < scheduled_at do
+          cancel(timer)
+          arm_retry(state, earliest)
+        else
+          state
+        end
     end
   end
 
-  defp schedule_retry(state), do: state
+  defp arm_retry(state, at) do
+    ref = make_ref()
+    delay = max(at - System.monotonic_time(:millisecond), 0)
+    timer = Process.send_after(self(), {:retry, ref}, delay)
+    %{state | retry: {ref, at, timer}}
+  end
 
   ## The room module's callbacks
 
@@ -2282,7 +2348,7 @@ defmodule Octoroom.Room.Server do
 
       {p, participants} ->
         if p.monitor, do: Process.demonitor(p.monitor, [:flush])
-        cancel(p.disconnected)
+        p = cancel_disconnect(p)
         cancel_pull_defer(p)
         if p.op, do: cancel(p.op.timer)
         if p.op, do: reply(p, Map.get(p.op, :request_tag), {:error, reason})
@@ -2311,7 +2377,7 @@ defmodule Octoroom.Room.Server do
           reason: reason
         })
 
-        if map_size(participants) == 0,
+        if map_size(participants) == 0 and state.recovering == nil,
           do: {:stop, :normal, state},
           else: {:noreply, reconcile(state)}
     end
@@ -2452,14 +2518,26 @@ defmodule Octoroom.Room.Server do
   defp disconnect(state, id) do
     p = state.participants[id]
     ref = make_ref()
-    Process.send_after(self(), {:disconnect_expired, id, ref}, state.grace_ms)
+    timer = Process.send_after(self(), {:disconnect_expired, id, ref}, state.grace_ms)
     Octoroom.broadcast(state.id, {:disconnected, public(p)})
-    put_p(state, %{p | pid: nil, monitor: nil, disconnected: ref})
+    put_p(state, %{p | pid: nil, monitor: nil, disconnected: {ref, timer}})
   end
+
+  defp cancel_disconnect(%{disconnected: {_ref, timer}} = p) do
+    cancel(timer)
+    %{p | disconnected: nil}
+  end
+
+  defp cancel_disconnect(p), do: p
 
   # After a rejoin: the client may have missed signals while it was away, so
   # it gets the full list of what it hears, and any request still waiting on
   # it again.
+  defp resync(state, %{media: :publish_lost} = p) do
+    {:noreply, state} = republish(state, p, :publish_lost)
+    state
+  end
+
   defp resync(state, p) do
     open = for {name, %{status: :open}} <- p.subs, do: name
     signal(p, :tracks, %{reset: true, added: track_infos(state, p, open), removed: []})
@@ -2482,6 +2560,7 @@ defmodule Octoroom.Room.Server do
   defp republish(state, p, reason) do
     Logger.info("Octoroom #{p.id} has to publish again: #{inspect(reason)}")
     # The client publishes everything again, so queued requests are moot.
+    if p.op, do: cancel(p.op.timer)
     if p.op, do: reply(p, Map.get(p.op, :request_tag), {:error, :republishing})
     for {_, _, tag} <- p.requests, do: reply(p, tag, {:error, :republishing})
 
@@ -2493,6 +2572,8 @@ defmodule Octoroom.Room.Server do
         session_id: nil,
         prepared_session: nil,
         pending_publish: nil,
+        publishing: %{},
+        publish_tag: nil,
         tracks: %{},
         requests: [],
         subs: %{},

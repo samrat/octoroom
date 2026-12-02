@@ -81,13 +81,15 @@ defmodule Octoroom.Peer do
        worker_id: opts.worker_id,
        server: opts.server,
        connect_timeout: Map.get(opts, :connect_timeout, @connect_timeout),
-       connect_timer: nil,
+       # Connection lifecycle: `:idle`, `{:connecting, timer_ref}`, or `:connected`.
+       connection: :idle,
        cf: opts.cloudflare,
        media_mod: media_mod,
        media: media,
        session_id: nil,
-       connected: false,
        queue: [],
+       # Active operation: `nil` or
+       # `%{id, kind, stage, batch, cancelled, payload}`.
        op: nil,
        # name => %{mid, sink, outlet, track_id, sent: boolean}
        outputs: %{},
@@ -96,9 +98,7 @@ defmodule Octoroom.Peer do
        # input => %{mid, ref, inlet}
        inputs: %{},
        # media ref => input
-       refs: %{},
-       # Refs closed while their push or pull was in flight.
-       cancelled: MapSet.new()
+       refs: %{}
      }}
   end
 
@@ -118,9 +118,14 @@ defmodule Octoroom.Peer do
 
     state =
       cond do
-        queued? -> %{state | queue: Enum.reject(state.queue, &(request_ref(&1) == ref))}
-        in_flight? -> %{state | cancelled: MapSet.put(state.cancelled, ref)}
-        true -> close_active(state, ref)
+        queued? ->
+          %{state | queue: Enum.reject(state.queue, &(request_ref(&1) == ref))}
+
+        in_flight? ->
+          put_in(state.op.cancelled, MapSet.put(state.op.cancelled, ref))
+
+        true ->
+          close_active(state, ref)
       end
 
     {:noreply, run_next(state)}
@@ -142,10 +147,10 @@ defmodule Octoroom.Peer do
   end
 
   @impl true
-  def handle_info({:step, op_id, step, result}, %{op: %{id: op_id}} = state),
-    do: step(state, step, result)
+  def handle_info({:step, op_id, stage, result}, %{op: %{id: op_id, stage: stage}} = state),
+    do: step(state, stage, result)
 
-  def handle_info({:step, _op_id, _step, _result}, state), do: {:noreply, state}
+  def handle_info({:step, _op_id, _stage, _result}, state), do: {:noreply, state}
 
   # The peer connection (linked) died.
   def handle_info({:EXIT, _pid, reason}, state) when reason != :normal,
@@ -153,17 +158,20 @@ defmodule Octoroom.Peer do
 
   def handle_info({:EXIT, _pid, :normal}, state), do: {:noreply, state}
 
-  def handle_info(:connect_timeout, %{connected: false} = state) do
+  def handle_info(
+        {:connect_timeout, ref},
+        %{connection: {:connecting, {ref, _timer}}} = state
+      ) do
     Logger.error(
       "Octoroom worker #{state.worker_id} couldn't connect to Cloudflare within " <>
         "#{state.connect_timeout} ms. Workers need outbound UDP to Cloudflare; " <>
         "check that this host's firewall or network allows it."
     )
 
-    {:stop, {:shutdown, :connect_timeout}, state}
+    {:stop, {:shutdown, :connect_timeout}, %{state | connection: :idle}}
   end
 
-  def handle_info(:connect_timeout, state), do: {:noreply, state}
+  def handle_info({:connect_timeout, _timer_ref}, state), do: {:noreply, state}
 
   def handle_info(message, state) do
     case state.media_mod.handle_info(message, state.media) do
@@ -176,6 +184,8 @@ defmodule Octoroom.Peer do
         {:noreply, state}
 
       {:connected, media} ->
+        state = cancel_connect_timer(state)
+
         :telemetry.execute(
           [:octoroom, :peer, :connect],
           %{duration_ms: System.monotonic_time(:millisecond) - state.started},
@@ -183,7 +193,7 @@ defmodule Octoroom.Peer do
         )
 
         report(state, :connected)
-        {:noreply, send_sinks(%{state | media: media, connected: true})}
+        {:noreply, send_sinks(%{state | media: media, connection: :connected})}
 
       {:failed, _media} ->
         Logger.error(
@@ -191,7 +201,7 @@ defmodule Octoroom.Peer do
             "(workers need outbound UDP to Cloudflare)"
         )
 
-        {:stop, {:shutdown, :connection_failed}, state}
+        {:stop, {:shutdown, :connection_failed}, cancel_connect_timer(state)}
 
       {:pli, track_ids, media} ->
         if is_binary(state.room_id) and is_binary(state.worker_id) do
@@ -210,7 +220,10 @@ defmodule Octoroom.Peer do
   end
 
   @impl true
-  def terminate(_reason, state), do: state.media_mod.close(state.media)
+  def terminate(_reason, state) do
+    cancel_connect_timer(state)
+    state.media_mod.close(state.media)
+  end
 
   ## Operations
 
@@ -220,8 +233,20 @@ defmodule Octoroom.Peer do
     state = %{state | queue: rest}
 
     case batch_ready(state, kind, batch) do
-      [] -> run_next(state)
-      batch -> start(%{state | op: %{id: make_ref(), kind: kind, batch: batch}})
+      [] ->
+        run_next(state)
+
+      batch ->
+        op = %{
+          id: make_ref(),
+          kind: kind,
+          stage: :starting,
+          batch: batch,
+          cancelled: MapSet.new(),
+          payload: nil
+        }
+
+        start(%{state | op: op})
     end
   end
 
@@ -233,6 +258,7 @@ defmodule Octoroom.Peer do
 
   defp start(%{session_id: nil} = state) do
     cf = state.cf
+    state = put_in(state.op.stage, :session)
     task(state, :session, fn -> Cloudflare.new_session(cf) end)
   end
 
@@ -247,13 +273,14 @@ defmodule Octoroom.Peer do
           do: %{mid: slot.mid, track_name: cf_track}
 
     {cf, session} = {state.cf, state.session_id}
-    state = %{state | media: media, op: Map.put(state.op, :items, items)}
+    state = %{state | media: media, op: %{state.op | stage: :pushed, payload: %{items: items}}}
     task(state, :pushed, fn -> Cloudflare.push_tracks(cf, session, offer, tracks) end)
   end
 
   defp start(%{op: %{kind: :pull, batch: batch}} = state) do
     sources = for {:pull, _input, source, _inlet} <- batch, do: source
     {cf, session} = {state.cf, state.session_id}
+    state = put_in(state.op.stage, :pulled)
     task(state, :pulled, fn -> Cloudflare.pull_tracks(cf, session, sources) end)
   end
 
@@ -261,7 +288,7 @@ defmodule Octoroom.Peer do
     mids = for {:close, _ref, mid} <- batch, do: mid
     {:ok, offer, media} = state.media_mod.stop_and_offer(state.media, mids)
     {cf, session} = {state.cf, state.session_id}
-    state = %{state | media: media}
+    state = %{state | media: media, op: %{state.op | stage: :closed}}
     task(state, :closed, fn -> Cloudflare.close_tracks(cf, session, mids, offer) end)
   end
 
@@ -270,11 +297,15 @@ defmodule Octoroom.Peer do
     {:noreply, start(%{state | session_id: session_id, media: media})}
   end
 
-  defp step(state, :pushed, {:ok, %{sdp: answer}}) do
+  defp step(
+         %{op: %{kind: :push, payload: %{items: items}}} = state,
+         :pushed,
+         {:ok, %{sdp: answer}}
+       ) do
     case state.media_mod.apply_answer(state.media, answer) do
       {:ok, media} ->
         state =
-          Enum.reduce(state.op.items, %{state | media: media}, fn
+          Enum.reduce(items, %{state | media: media}, fn
             {{:push, name, _cf_track, outlet, _kind}, slot}, state ->
               track_id = Map.get(slot, :track_id)
 
@@ -294,7 +325,7 @@ defmodule Octoroom.Peer do
                 else: state
           end)
 
-        refs = for {{:push, name, _, _, _}, _} <- state.op.items, do: {:output, name}
+        refs = for {{:push, name, _, _, _}, _} <- items, do: {:output, name}
         {:noreply, state |> await_connection() |> send_sinks() |> finish(refs)}
 
       {:error, reason} ->
@@ -302,9 +333,9 @@ defmodule Octoroom.Peer do
     end
   end
 
-  defp step(state, :pulled, {:ok, %{tracks: pulled} = resp}) do
+  defp step(%{op: %{kind: :pull, batch: batch}} = state, :pulled, {:ok, %{tracks: pulled} = resp}) do
     by_source =
-      Map.new(state.op.batch, fn {:pull, input, src, inlet} ->
+      Map.new(batch, fn {:pull, input, src, inlet} ->
         {{src.session_id, src.track_name}, {input, inlet}}
       end)
 
@@ -320,7 +351,7 @@ defmodule Octoroom.Peer do
     mentioned = MapSet.new(Enum.map(added, &elem(&1, 0)) ++ Enum.map(failed, &elem(&1, 0)))
 
     missing =
-      for {:pull, input, _, _} <- state.op.batch,
+      for {:pull, input, _, _} <- batch,
           not MapSet.member?(mentioned, input),
           do: {input, :missing}
 
@@ -334,7 +365,13 @@ defmodule Octoroom.Peer do
         case state.media_mod.answer_offer(state.media, resp.sdp) do
           {:ok, answer, refs, media} ->
             {cf, session} = {state.cf, state.session_id}
-            op = Map.merge(state.op, %{added: Enum.reverse(added), refs: refs})
+
+            op = %{
+              state.op
+              | stage: :renegotiated,
+                payload: %{added: Enum.reverse(added), refs: refs}
+            }
+
             state = %{state | media: media, op: op}
 
             {:noreply,
@@ -350,18 +387,22 @@ defmodule Octoroom.Peer do
     end
   end
 
-  defp step(state, :pulled, {:error, reason}) do
-    for {:pull, input, _, _} <- state.op.batch, do: report(state, {:pull_failed, input, reason})
+  defp step(%{op: %{kind: :pull, batch: batch}} = state, :pulled, {:error, reason}) do
+    for {:pull, input, _, _} <- batch, do: report(state, {:pull_failed, input, reason})
     {:noreply, finish(state, [])}
   end
 
-  defp step(state, :renegotiated, :ok) do
+  defp step(
+         %{op: %{kind: :pull, payload: %{added: added, refs: op_refs}}} = state,
+         :renegotiated,
+         :ok
+       ) do
     media = state.media_mod.renegotiated(state.media)
     state = await_connection(state)
 
     state =
-      Enum.reduce(state.op.added, %{state | media: media}, fn {input, inlet, mid}, state ->
-        ref = Map.get(state.op.refs, mid, mid)
+      Enum.reduce(added, %{state | media: media}, fn {input, inlet, mid}, state ->
+        ref = Map.get(op_refs, mid, mid)
         report(state, {:pulled, input})
 
         %{
@@ -371,24 +412,27 @@ defmodule Octoroom.Peer do
         }
       end)
 
-    {:noreply, finish(state, Enum.map(state.op.added, &{:input, elem(&1, 0)}))}
+    {:noreply, finish(state, Enum.map(added, &{:input, elem(&1, 0)}))}
   end
 
-  defp step(state, :closed, {:ok, %{sdp: answer}}) when is_binary(answer) do
+  defp step(%{op: %{kind: :close}} = state, :closed, {:ok, %{sdp: answer}})
+       when is_binary(answer) do
     case state.media_mod.apply_answer(state.media, answer) do
       {:ok, media} -> {:noreply, finish(%{state | media: media}, [])}
       {:error, reason} -> stop(state, {:close_failed, reason})
     end
   end
 
-  defp step(state, step, {:error, reason}), do: stop(state, {:"#{step}_failed", reason})
+  defp step(state, stage, {:error, reason}), do: stop(state, {:"#{stage}_failed", reason})
 
-  defp step(state, step, other), do: stop(state, {:"#{step}_failed", {:unexpected, other}})
+  defp step(state, stage, other), do: stop(state, {:"#{stage}_failed", {:unexpected, other}})
 
-  # Ends the operation. Refs closed while it was in flight are closed now.
-  defp finish(state, refs) do
-    {late, cancelled} = Enum.split_with(state.cancelled, &(&1 in refs))
-    state = %{state | op: nil, cancelled: MapSet.new(cancelled)}
+  # Ends the operation. Any refs cancelled during *this* operation that
+  # succeeded are closed now; refs that failed are discarded with the op so
+  # they cannot poison later retries.
+  defp finish(%{op: op} = state, succeeded_refs) do
+    late = Enum.filter(op.cancelled, &(&1 in succeeded_refs))
+    state = %{state | op: nil}
     state = Enum.reduce(late, state, &close_active(&2, &1))
     run_next(state)
   end
@@ -429,19 +473,24 @@ defmodule Octoroom.Peer do
   end
 
   # After the first negotiation, the connection has a while to come up.
-  defp await_connection(%{connected: false, connect_timer: nil} = state),
-    do: %{
-      state
-      | connect_timer: Process.send_after(self(), :connect_timeout, state.connect_timeout)
-    }
+  defp await_connection(%{connection: :idle} = state) do
+    ref = make_ref()
+    timer = Process.send_after(self(), {:connect_timeout, ref}, state.connect_timeout)
+    %{state | connection: {:connecting, {ref, timer}}}
+  end
 
   defp await_connection(state), do: state
 
+  defp cancel_connect_timer(%{connection: {:connecting, {_ref, timer}}} = state) do
+    Process.cancel_timer(timer)
+    %{state | connection: :idle}
+  end
+
+  defp cancel_connect_timer(state), do: state
+
   # Outlets get their sink once the connection is up, so their first packet
   # reaches Cloudflare and the track can be pulled.
-  defp send_sinks(%{connected: false} = state), do: state
-
-  defp send_sinks(state) do
+  defp send_sinks(%{connection: :connected} = state) do
     outputs =
       Map.new(state.outputs, fn
         {name, %{sent: false} = o} ->
@@ -454,6 +503,8 @@ defmodule Octoroom.Peer do
 
     %{state | outputs: outputs}
   end
+
+  defp send_sinks(state), do: state
 
   defp deliver(inlet, {:rtp, packet}), do: send(inlet, {:octoroom_rtp, packet})
 
@@ -474,7 +525,7 @@ defmodule Octoroom.Peer do
   defp report(state, result),
     do: send(state.server, {:peer_result, state.worker_id, self(), result})
 
-  defp task(state, step, fun) do
+  defp task(state, stage, fun) do
     peer = self()
     op_id = state.op.id
 
@@ -486,7 +537,7 @@ defmodule Octoroom.Peer do
           error -> {:error, {:exception, Exception.message(error)}}
         end
 
-      send(peer, {:step, op_id, step, result})
+      send(peer, {:step, op_id, stage, result})
     end)
 
     state
