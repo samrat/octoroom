@@ -56,6 +56,36 @@ public final class RoomClient {
     case error(any Error)
   }
 
+  private enum Phase {
+    case idle
+    case joiningChannel(
+      generation: Int, channel: PhoenixChannel,
+      continuation: CheckedContinuation<JSONValue, Error>?)
+    case openingMedia(generation: Int, channel: PhoenixChannel)
+    case connectingMedia(generation: Int, channel: PhoenixChannel)
+    case joined(generation: Int, channel: PhoenixChannel)
+    case reconnecting(generation: Int, channel: PhoenixChannel)
+    case republishing(generation: Int, channel: PhoenixChannel)
+
+    var publicState: State {
+      switch self {
+      case .idle: return .idle
+      case .joiningChannel, .openingMedia, .connectingMedia: return .joining
+      case .joined, .reconnecting, .republishing: return .joined
+      }
+    }
+
+    var channel: PhoenixChannel? {
+      switch self {
+      case .idle:
+        return nil
+      case .joiningChannel(_, let ch, _), .openingMedia(_, let ch), .connectingMedia(_, let ch),
+        .joined(_, let ch), .reconnecting(_, let ch), .republishing(_, let ch):
+        return ch
+      }
+    }
+  }
+
   /// How long the offer waits for a first ICE candidate. See `connectMedia`.
   public static let iceCandidateWait: Duration = .milliseconds(100)
   public static let connectTimeout: Duration = .seconds(15)
@@ -93,7 +123,7 @@ public final class RoomClient {
 
   // MARK: internals
 
-  @ObservationIgnored private var channel: PhoenixChannel?
+  @ObservationIgnored private var phase: Phase = .idle
   @ObservationIgnored private var pc: (any PeerConnection)?
   @ObservationIgnored private var iceServers: [IceServer] = []
   @ObservationIgnored public private(set) var resumeToken: String?
@@ -101,27 +131,43 @@ public final class RoomClient {
   @ObservationIgnored private var captureTasks: [Source: (config: CaptureConfig, trackId: String, task: Task<Void, Never>)] = [:]
   @ObservationIgnored private var queueTail: Task<Void, Never>?
   @ObservationIgnored private var generation = 0
-  @ObservationIgnored private var joinWaiter: JoinWaiter?
   @ObservationIgnored private var connectionWaiters: [UUID: (PeerConnectionState?) -> Bool] = [:]
   @ObservationIgnored private var subscribers: [UUID: AsyncStream<Event>.Continuation] = [:]
 
   private final class LocalEntry {
+    enum PublishState {
+      case pendingInitial
+      case publishing(Task<JSONValue, Error>, transceiver: (any Transceiver)?)
+      case published(any Transceiver)
+    }
+
     let media: any LocalMediaTrack
     let owned: Bool
-    var muted = false
-    var transceiver: (any Transceiver)?
-    var ready: Task<JSONValue, Error>?
+    var muted: Bool
+    var publishState: PublishState
 
-    init(media: any LocalMediaTrack, owned: Bool, ready: Task<JSONValue, Error>? = nil) {
+    var transceiver: (any Transceiver)? {
+      switch publishState {
+      case .published(let t): return t
+      case .publishing(_, let t): return t
+      case .pendingInitial: return nil
+      }
+    }
+
+    var readyTask: Task<JSONValue, Error>? {
+      if case .publishing(let task, _) = publishState { return task }
+      return nil
+    }
+
+    init(
+      media: any LocalMediaTrack, owned: Bool, muted: Bool = false,
+      publishState: PublishState = .pendingInitial
+    ) {
       self.media = media
       self.owned = owned
-      self.ready = ready
+      self.muted = muted
+      self.publishState = publishState
     }
-  }
-
-  private final class JoinWaiter {
-    var continuation: CheckedContinuation<JSONValue, Error>?
-    var joined = false
   }
 
   /// - Parameters:
@@ -162,9 +208,13 @@ public final class RoomClient {
     for continuation in subscribers.values { continuation.yield(event) }
   }
 
-  private func setState(_ state: State) {
-    self.state = state
-    emit(.state(state))
+  private func setPhase(_ next: Phase) {
+    phase = next
+    let nextState = next.publicState
+    if nextState != state {
+      state = nextState
+      emit(.state(nextState))
+    }
   }
 
   // MARK: - joining and leaving
@@ -173,8 +223,9 @@ public final class RoomClient {
   /// what the server subscribes this client to. Returns the join reply.
   @discardableResult
   public func join() async throws -> JSONValue {
-    guard state == .idle else { throw OctoroomError.invalidState("can't join while \(state)") }
-    setState(.joining)
+    guard case .idle = phase else {
+      throw OctoroomError.invalidState("can't join while \(state)")
+    }
     // `leave()` mid-join tears down and bumps the generation: this join
     // then stops at its next step instead of carrying on with a dead client.
     let generation = self.generation
@@ -183,28 +234,30 @@ public final class RoomClient {
       socket.connect()
       // A closure, so a rejoin sends the latest resume token.
       let channel = socket.channel(topic) { [weak self] in self?.joinParams() ?? [:] }
-      self.channel = channel
-      bind(channel)
+      setPhase(.joiningChannel(generation: generation, channel: channel, continuation: nil))
+      bind(channel, generation: generation)
 
-      let waiter = JoinWaiter()
-      joinWaiter = waiter
-      let reply = try await withCheckedThrowingContinuation { continuation in
-        waiter.continuation = continuation
+      let reply = try await withCheckedThrowingContinuation {
+        (continuation: CheckedContinuation<JSONValue, Error>) in
+        guard case .joiningChannel(let gen, let ch, nil) = phase, gen == generation else {
+          continuation.resume(throwing: OctoroomError.channelClosed)
+          return
+        }
+        phase = .joiningChannel(generation: gen, channel: ch, continuation: continuation)
         channel.join(timeout: Self.pushTimeout) { [weak self] result in
-          guard let self else { return }
+          guard let self, self.generation == generation else { return }
           switch result {
           case .success(let reply):
-            if waiter.joined {
-              self.onRejoined(reply)
-            } else if let continuation = waiter.continuation {
-              waiter.joined = true
-              waiter.continuation = nil
-              continuation.resume(returning: reply)
+            if case .joiningChannel(_, let ch, let cont) = self.phase {
+              self.phase = .joiningChannel(generation: generation, channel: ch, continuation: nil)
+              cont?.resume(returning: reply)
+            } else {
+              self.onRejoined(reply, generation: generation)
             }
           case .failure(let error):
-            if let continuation = waiter.continuation {
-              waiter.continuation = nil
-              continuation.resume(throwing: error)
+            if case .joiningChannel(_, let ch, let cont) = self.phase {
+              self.phase = .joiningChannel(generation: generation, channel: ch, continuation: nil)
+              cont?.resume(throwing: error)
             }
           }
         }
@@ -212,10 +265,15 @@ public final class RoomClient {
       try checkCurrent(generation)
       onJoinReply(reply)
 
+      setPhase(.openingMedia(generation: generation, channel: channel))
       try await openLocalMedia(generation)
-      try await connectMedia()
       try checkCurrent(generation)
-      setState(.joined)
+
+      setPhase(.connectingMedia(generation: generation, channel: channel))
+      try await connectMedia(generation)
+      try checkCurrent(generation)
+
+      setPhase(.joined(generation: generation, channel: channel))
       syncCapture()
       return reply
     } catch {
@@ -226,12 +284,15 @@ public final class RoomClient {
 
   /// Leaves the room and stops what this client captured.
   public func leave() {
-    guard state != .idle else { return }
-    teardown(.left)
+    guard case .idle = phase else {
+      teardown(.left)
+      return
+    }
   }
 
-  private func checkCurrent(_ generation: Int) throws {
+  private func checkCurrent(_ generation: Int, pc expectedPC: (any PeerConnection)? = nil) throws {
     if self.generation != generation { throw OctoroomError.channelClosed }
+    if let expectedPC, self.pc !== expectedPC { throw OctoroomError.channelClosed }
   }
 
   private func joinParams() -> JSONValue {
@@ -240,7 +301,7 @@ public final class RoomClient {
     return .object(object)
   }
 
-  private func bind(_ channel: PhoenixChannel) {
+  private func bind(_ channel: PhoenixChannel, generation: Int) {
     channel.on("renegotiate") { [weak self] p in self?.serially { try await $0.onRenegotiate(p) } }
     channel.on("close") { [weak self] p in self?.serially { try await $0.onClose(p) } }
     channel.on("push") { [weak self] p in self?.serially { try await $0.onPush(p) } }
@@ -261,12 +322,21 @@ public final class RoomClient {
     channel.on("resume_token") { [weak self] p in
       if let token = p["token"]?.stringValue { self?.resumeToken = token }
     }
-    channel.on("republish") { [weak self] _ in self?.serially { try await $0.restartMedia() } }
+    channel.on("republish") { [weak self] _ in
+      self?.serially { try await $0.restartMedia(generation) }
+    }
     channel.onError { [weak self] in
-      if self?.state == .joined { self?.emit(.reconnecting) }
+      guard let self, self.generation == generation else { return }
+      switch self.phase {
+      case .joined(let gen, let ch), .republishing(let gen, let ch):
+        self.setPhase(.reconnecting(generation: gen, channel: ch))
+        self.emit(.reconnecting)
+      default:
+        break
+      }
     }
     channel.onClose { [weak self, weak channel] in
-      guard let self, let channel, self.channel === channel else { return }
+      guard let self, let channel, self.phase.channel === channel else { return }
       self.teardown(.closed)
     }
   }
@@ -283,8 +353,18 @@ public final class RoomClient {
     syncCapture()
   }
 
-  private func onRejoined(_ reply: JSONValue) {
+  private func onRejoined(_ reply: JSONValue, generation: Int) {
+    guard self.generation == generation else { return }
     onJoinReply(reply)
+    // Socket dropped and rejoined while initial join is still opening media or
+    // connecting WebRTC: refresh metadata without emitting premature `.reconnected`.
+    switch phase {
+    case .openingMedia, .connectingMedia, .joiningChannel, .idle:
+      return
+    case .joined(let gen, let ch), .reconnecting(let gen, let ch), .republishing(let gen, let ch):
+      setPhase(.joined(generation: gen, channel: ch))
+    }
+
     let resumed = reply["resumed"]?.boolValue ?? false
     emit(.reconnected(resumed: resumed))
     // A restarted server adopts the session but not the mute flags.
@@ -295,7 +375,7 @@ public final class RoomClient {
     }
     // Nothing to resume (the token expired, or the session was never
     // published): start over as a new participant.
-    if !resumed && state == .joined { serially { try await $0.restartMedia() } }
+    if !resumed && state == .joined { serially { try await $0.restartMedia(generation) } }
   }
 
   // The mic (and the camera, with `video`), provided or opened by the engine.
@@ -312,13 +392,18 @@ public final class RoomClient {
         throw OctoroomError.channelClosed
       }
     }
-    for (source, track) in media { local[source] = LocalEntry(media: track, owned: owned) }
+    for (source, track) in media {
+      let muted = source == .mic ? isMuted : false
+      if muted { track.isEnabled = false }
+      local[source] = LocalEntry(media: track, owned: owned, muted: muted)
+    }
     if local.isEmpty { throw OctoroomError.media("nothing to publish: no audio or video track") }
     emitLocal()
   }
 
   // A peer connection to Cloudflare with every local source published on it.
-  private func connectMedia() async throws {
+  private func connectMedia(_ generation: Int) async throws {
+    try checkCurrent(generation)
     let pc = try engine.makePeerConnection(iceServers: iceServers)
     self.pc = pc
     pc.onConnectionStateChange = { [weak self, weak pc] state in
@@ -330,8 +415,14 @@ public final class RoomClient {
     }
 
     let entries = Source.allCases.compactMap { source in local[source].map { (source, $0) } }
-    for (_, entry) in entries { entry.transceiver = try pc.addTransceiver(sending: entry.media) }
-    try await pc.setLocalDescription(.offer, sdp: try await pc.createOffer())
+    for (_, entry) in entries {
+      let transceiver = try pc.addTransceiver(sending: entry.media)
+      entry.publishState = .published(transceiver)
+    }
+    let offer = try await pc.createOffer()
+    try checkCurrent(generation, pc: pc)
+    try await pc.setLocalDescription(.offer, sdp: offer)
+    try checkCurrent(generation, pc: pc)
     // Cloudflare is ICE-lite: this client sends the connectivity checks,
     // from whatever candidates it has, to the ones in Cloudflare's answer,
     // and Cloudflare learns this client's address from them. So the offer
@@ -340,50 +431,88 @@ public final class RoomClient {
     // some interface's STUN never answered. The offer waits only for a first
     // candidate, briefly, in case one with none is refused.
     _ = await pc.firstIceCandidate(timeout: Self.iceCandidateWait)
+    try checkCurrent(generation, pc: pc)
 
     var mids: [String: JSONValue] = [:]
-    for (source, entry) in entries { mids[source.rawValue] = entry.transceiver?.mid.map(JSONValue.string) ?? .null }
+    for (source, entry) in entries {
+      mids[source.rawValue] = entry.transceiver?.mid.map(JSONValue.string) ?? .null
+    }
     let reply = try await push("publish", ["sdp": .string(pc.localSDP ?? ""), "mids": .object(mids)])
+    try checkCurrent(generation, pc: pc)
     try await pc.setRemoteDescription(.answer, sdp: reply["sdp"]?.stringValue ?? "")
+    try checkCurrent(generation, pc: pc)
     try await peerConnected(pc, timeout: Self.connectTimeout)
+    try checkCurrent(generation, pc: pc)
     _ = try await push("connected")
+    try checkCurrent(generation, pc: pc)
     for (source, entry) in entries where entry.muted {
       Task { _ = try? await self.push("mute", ["source": .string(source.rawValue), "muted": true]) }
     }
   }
 
   // The server lost this client's session: publish again on a new one.
-  private func restartMedia() async throws {
-    guard !local.isEmpty else { return }
+  private func restartMedia(_ generation: Int) async throws {
+    guard self.generation == generation, !local.isEmpty else { return }
+    if let ch = phase.channel {
+      setPhase(.republishing(generation: generation, channel: ch))
+    }
     clearRemote()
+    let waiters = connectionWaiters
+    connectionWaiters = [:]
+    for waiter in waiters.values { _ = waiter(nil) }
     pc?.close()
     pc = nil
-    try await connectMedia()
-    syncCapture()
+    for entry in local.values { entry.publishState = .pendingInitial }
+    do {
+      try await connectMedia(generation)
+      if self.generation == generation, let ch = phase.channel {
+        setPhase(.joined(generation: generation, channel: ch))
+        syncCapture()
+      }
+    } catch {
+      if self.generation == generation, let ch = phase.channel {
+        setPhase(.joined(generation: generation, channel: ch))
+      }
+      throw error
+    }
   }
 
   private func peerConnected(_ pc: any PeerConnection, timeout: Duration) async throws {
-    if pc.connectionState == .connected { return }
+    switch pc.connectionState {
+    case .connected:
+      return
+    case .failed:
+      throw OctoroomError.connectionFailed("connection to Cloudflare failed")
+    case .closed:
+      throw OctoroomError.channelClosed
+    default:
+      break
+    }
+
     let id = UUID()
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+      let timeoutTask = Task { [weak self] in
+        try? await Task.sleep(for: timeout)
+        guard let self, !Task.isCancelled, self.connectionWaiters.removeValue(forKey: id) != nil else { return }
+        continuation.resume(throwing: OctoroomError.timedOut("connection to Cloudflare"))
+      }
+
       // Returns true when it has resumed the continuation; it's removed then.
       connectionWaiters[id] = { state in
         switch state {
         case .connected:
+          timeoutTask.cancel()
           continuation.resume()
         case .failed:
+          timeoutTask.cancel()
           continuation.resume(throwing: OctoroomError.connectionFailed("connection to Cloudflare failed"))
-        case nil:
+        case .closed, nil:
+          timeoutTask.cancel()
           continuation.resume(throwing: OctoroomError.channelClosed)
         default:
           return false
         }
         return true
-      }
-      Task { [weak self] in
-        try? await Task.sleep(for: timeout)
-        guard let self, self.connectionWaiters.removeValue(forKey: id) != nil else { return }
-        continuation.resume(throwing: OctoroomError.timedOut("connection to Cloudflare"))
       }
     }
   }
@@ -394,13 +523,20 @@ public final class RoomClient {
   }
 
   private func teardown(_ reason: LeaveReason) {
+    if case .idle = phase { return }
+    let channel = phase.channel
+    let joinContinuation: CheckedContinuation<JSONValue, Error>?
+    if case .joiningChannel(_, _, let cont) = phase {
+      joinContinuation = cont
+    } else {
+      joinContinuation = nil
+    }
+
     generation += 1
     queueTail = nil
-    if let continuation = joinWaiter?.continuation {
-      joinWaiter?.continuation = nil
-      continuation.resume(throwing: OctoroomError.channelClosed)
-    }
-    joinWaiter = nil
+    setPhase(.idle)
+
+    joinContinuation?.resume(throwing: OctoroomError.channelClosed)
     let waiters = connectionWaiters
     connectionWaiters = [:]
     for waiter in waiters.values { _ = waiter(nil) }
@@ -410,23 +546,21 @@ public final class RoomClient {
     stopAllCaptures()
     pc?.close()
     pc = nil
-    connectionState = .closed
+    connectionState = .new
     for entry in local.values where entry.owned { entry.media.stop() }
     local = [:]
     emitLocal()
-    let channel = self.channel
-    self.channel = nil
     if reason != .closed { channel?.leave() }
     participants = []
     workers = []
     participantId = nil
+    iceServers = []
     resumeToken = nil
     isMuted = false
     emit(.participants([]))
     emit(.workers([]))
     emit(.left(reason))
     if reason == .closed { emit(.error(OctoroomError.removed)) }
-    setState(.idle)
   }
 
   // MARK: - publishing
@@ -455,7 +589,15 @@ public final class RoomClient {
   /// Turns the camera on: a track you give, or one the engine opens.
   public func startCamera(_ track: (any LocalMediaTrack)? = nil) async throws {
     if let track { return try await publish([.camera: track]) }
+    guard state == .joined else { throw OctoroomError.invalidState("can't publish while \(state)") }
+    guard local[.camera] == nil else { throw OctoroomError.invalidState("camera is already published") }
+    let generation = self.generation
     let camera = try await engine.openCamera()
+    if self.generation != generation || state != .joined || local[.camera] != nil {
+      camera.stop()
+      throw OctoroomError.invalidState(
+        state != .joined ? "can't publish while \(state)" : "camera is already published")
+    }
     try await publish([.camera: camera], owned: true)
   }
 
@@ -470,18 +612,32 @@ public final class RoomClient {
     let sources = Source.allCases.filter { tracks[$0] != nil }
     let request = Task { try await self.push("publish_tracks", ["sources": .array(sources.map { .string($0.rawValue) })]) }
     for source in sources {
-      local[source] = LocalEntry(media: tracks[source]!, owned: owned, ready: request)
+      local[source] = LocalEntry(
+        media: tracks[source]!, owned: owned, publishState: .publishing(request, transceiver: nil))
     }
     emitLocal()
 
     do {
       _ = try await request.value
+      for source in sources {
+        if let entry = local[source], case .publishing(let task, let t) = entry.publishState, task == request {
+          entry.publishState = t.map { .published($0) } ?? .pendingInitial
+        }
+      }
       syncCapture()
     } catch {
       // The session is being published again from scratch, these included.
-      if case .rejected("republishing") = error as? OctoroomError { return }
+      if case .rejected("republishing") = error as? OctoroomError {
+        for source in sources {
+          if let entry = local[source], entry.readyTask == request {
+            entry.publishState = .pendingInitial
+          }
+        }
+        syncCapture()
+        return
+      }
       for source in sources {
-        guard let entry = local[source], entry.ready == request else { continue }
+        guard let entry = local[source], entry.readyTask == request else { continue }
         local[source] = nil
         if owned { entry.media.stop() }
       }
@@ -493,7 +649,7 @@ public final class RoomClient {
   /// Stops publishing a source: everyone's pulls of it close, then its transceiver does.
   public func stop(_ source: Source) async {
     guard let entry = local[source] else { return }
-    _ = try? await entry.ready?.value
+    _ = try? await entry.readyTask?.value
     guard local[source] === entry else { return }
     // Stop sending now (and turn the camera light off); the server closes
     // the transceiver once nobody pulls the track any more.
@@ -579,7 +735,13 @@ public final class RoomClient {
       } else {
         transceiver = try pc.addTransceiver(kind: source?.kind ?? .audio)
       }
-      entry?.transceiver = transceiver
+      if let entry {
+        if case .publishing(let req, _) = entry.publishState {
+          entry.publishState = .publishing(req, transceiver: transceiver)
+        } else {
+          entry.publishState = .published(transceiver)
+        }
+      }
       added.append((name, transceiver))
     }
 
@@ -593,11 +755,23 @@ public final class RoomClient {
       try await pc.setRemoteDescription(.answer, sdp: reply["sdp"]?.stringValue ?? "")
     } catch {
       if pc.signalingState == .haveLocalOffer { try? await pc.setLocalDescription(.rollback, sdp: "") }
-      for (_, t) in added { t.stop() }
+      for (name, t) in added {
+        t.stop()
+        if let source = Source(rawValue: name), let entry = local[source],
+          case .publishing(let req, _) = entry.publishState
+        {
+          entry.publishState = .publishing(req, transceiver: nil)
+        }
+      }
       throw error
     }
     // The server pulls them for others once they flow.
     _ = try await push("connected")
+    for (name, _) in added {
+      if let source = Source(rawValue: name), let entry = local[source], entry.muted {
+        Task { _ = try? await self.push("mute", ["source": .string(source.rawValue), "muted": true]) }
+      }
+    }
     syncCapture()
   }
 
@@ -739,7 +913,11 @@ public final class RoomClient {
       let task = Task { [weak self] in
         while !Task.isCancelled {
           guard let self, self.generation == generation else { return }
-          if let entry = self.local[source], !entry.muted, entry.media.isLive,
+          guard let entry = self.local[source], entry.media.isLive else {
+            self.syncCapture()
+            return
+          }
+          if !entry.muted,
             let frame = await track.snapshot(
               maxDimension: config.maxDimension, quality: config.quality)
           {
@@ -776,7 +954,7 @@ public final class RoomClient {
   }
 
   private func push(_ event: String, _ payload: JSONValue = [:]) async throws -> JSONValue {
-    guard let channel else { throw OctoroomError.channelClosed }
+    guard let channel = phase.channel else { throw OctoroomError.channelClosed }
     return try await channel.push(event, payload, timeout: Self.pushTimeout)
   }
 }

@@ -99,13 +99,20 @@ export class RoomClient {
     this.captures = new Map() // source => {timer, inFlight, config, track, cleanup}
     this.capturing = []
     this.participantId = null
+    this.iceServers = null
+    this.muted = false
     this.remote = new Map() // mid => {mid, track, kind, source, participant_id, gain, stream, element}
     // What this client publishes: source => {track, owned, muted, transceiver, ready}.
     this.local = new Map()
     this.queue = Promise.resolve()
+    // Public state: "idle" | "joining" | "joined".
+    // Internal phase: "idle" | "joining_channel" | "opening_media" |
+    //   "connecting_media" | "joined" | "reconnecting" | "republishing".
+    this.phase = "idle"
     this.state = "idle"
     this.resumeToken = null
-    // Bumped by every teardown, so a join that's left part way stops.
+    this.sessionAbort = null
+    // Bumped by every teardown, so a join or queued op from a prior session stops.
     this.generation = 0
   }
 
@@ -124,19 +131,31 @@ export class RoomClient {
     }
   }
 
+  setPhase(phase) {
+    this.phase = phase
+    const nextState = phase === "idle" ? "idle" : phase === "joining_channel" || phase === "opening_media" || phase === "connecting_media" ? "joining" : "joined"
+    if (nextState !== this.state) {
+      this.state = nextState
+      this.emit("state", nextState)
+    }
+  }
+
   setState(state) {
-    this.state = state
-    this.emit("state", state)
+    this.setPhase(state)
   }
 
   async join() {
-    if (this.state !== "idle") throw new Error(`can't join while ${this.state}`)
-    this.setState("joining")
+    if (this.phase !== "idle") throw new Error(`can't join while ${this.state}`)
+    const generation = this.generation
+    const abort = new AbortController()
+    this.sessionAbort = abort
+    this.setPhase("joining_channel")
     // leave() mid-join rejects the step this join is waiting on, so it
     // settles now rather than when that step times out, and doesn't tear
     // down again (possibly a newer join).
-    const generation = this.generation
-    const left = new Promise((_, reject) => (this.abortJoin = () => reject(new Error("left while joining"))))
+    const left = new Promise((_, reject) => {
+      this.abortJoin = (reason = "left while joining") => reject(new Error(reason))
+    })
     const step = (promise) => {
       promise.catch(() => {})
       return Promise.race([promise, left])
@@ -158,26 +177,45 @@ export class RoomClient {
       channel.on("worker_event", (event) => this.emit("worker_event", event))
       channel.on("capture", (payload) => this.onCapture(payload))
       channel.on("resume_token", ({token}) => (this.resumeToken = token))
-      channel.on("republish", () => this.serially(() => this.restartMedia()))
-      channel.onError(() => this.state === "joined" && this.emit("reconnecting"))
+      channel.on("republish", () => this.serially(() => this.restartMedia(generation)))
+      channel.onError(() => {
+        if (this.generation !== generation) return
+        if (this.phase === "joined" || this.phase === "republishing") {
+          this.setPhase("reconnecting")
+          this.emit("reconnecting")
+        }
+      })
       channel.onClose(() => this.channel === channel && this.teardown("closed"))
 
       const joinStarted = performance.now()
       const reply = await step(new Promise((resolve, reject) => {
-        let joined = false
         channel
           .join(PUSH_TIMEOUT_MS)
           // Phoenix runs these again on every rejoin.
-          .receive("ok", (reply) => (joined ? this.onRejoined(reply) : ((joined = true), resolve(reply))))
-          .receive("error", (r) => !joined && reject(new Error(r?.reason || "join failed")))
-          .receive("timeout", () => !joined && reject(new Error("join timed out")))
+          .receive("ok", (reply) => {
+            if (this.generation !== generation) return
+            if (this.phase === "joining_channel") resolve(reply)
+            else this.onRejoined(reply, generation)
+          })
+          .receive("error", (r) => this.phase === "joining_channel" && reject(new Error(r?.reason || "join failed")))
+          .receive("timeout", () => this.phase === "joining_channel" && reject(new Error("join timed out")))
       }))
+      if (this.generation !== generation) throw new Error("left while joining")
       this.onJoinReply(reply)
       const mediaStarted = performance.now()
 
+      this.setPhase("opening_media")
       await step(this.openLocalMedia(generation))
+      if (this.generation !== generation) throw new Error("left while joining")
 
-      await step(this.connectMedia({join_ms: mediaStarted - joinStarted, media_ms: performance.now() - mediaStarted}))
+      this.setPhase("connecting_media")
+      await step(
+        this.connectMedia(generation, {
+          join_ms: mediaStarted - joinStarted,
+          media_ms: performance.now() - mediaStarted,
+        }),
+      )
+      if (this.generation !== generation) throw new Error("left while joining")
       this.abortJoin = null
       // Closing the tab looks like a dropped connection, which the server
       // holds for a while in case it comes back: say goodbye instead. On
@@ -189,7 +227,7 @@ export class RoomClient {
       this.onPageHide = (event) => (event.type === "pagehide" || !event.defaultPrevented) && this.leave()
       window.addEventListener("beforeunload", this.onPageHide)
       window.addEventListener("pagehide", this.onPageHide)
-      this.setState("joined")
+      this.setPhase("joined")
       this.syncCapture()
       return reply
     } catch (error) {
@@ -228,14 +266,23 @@ export class RoomClient {
     this.stream = stream
     const [audio] = stream.getAudioTracks()
     const [video] = stream.getVideoTracks()
-    if (audio) this.local.set("mic", {track: audio, owned, muted: false})
+    if (audio) {
+      audio.enabled = !this.muted
+      this.local.set("mic", {track: audio, owned, muted: this.muted})
+    }
     if (video) this.local.set("camera", {track: video, owned, muted: false})
     if (this.local.size === 0) throw new Error("nothing to publish: no audio or video track")
     this.emit("local", this.localTracks())
   }
 
-  onRejoined(reply) {
+  onRejoined(reply, generation = this.generation) {
+    if (this.generation !== generation) return
     this.onJoinReply(reply)
+    // Socket dropped and rejoined before initial media connection finished:
+    // keep the refreshed join metadata without emitting a premature "reconnected".
+    if (this.phase === "opening_media" || this.phase === "connecting_media") return
+
+    this.setPhase("joined")
     this.emit("reconnected", {resumed: reply.resumed})
     // A restarted server adopts the session but not the mute flags.
     if (reply.resumed) {
@@ -245,14 +292,23 @@ export class RoomClient {
     }
     // Nothing to resume (the token expired, or the session was never
     // published): start over as a new participant.
-    if (!reply.resumed && this.state === "joined") this.serially(() => this.restartMedia())
+    if (!reply.resumed && this.state === "joined") {
+      this.serially(() => this.restartMedia(generation))
+    }
   }
 
   // A peer connection to Cloudflare with every local source published on it.
   // `timings` (ms) are what the join measured before this; with this
   // function's own, they go to the server with `connected` and to the app as
   // a "timings" event.
-  async connectMedia(timings = {}) {
+  async connectMedia(generation = this.generation, timings = {}) {
+    const assertCurrent = (pc) => {
+      if (this.generation !== generation || (pc && this.pc !== pc)) {
+        throw new Error("left while joining")
+      }
+    }
+    assertCurrent()
+    const signal = this.sessionAbort?.signal
     const pc = new RTCPeerConnection({iceServers: this.iceServers, bundlePolicy: "max-bundle"})
     this.pc = pc
     pc.onconnectionstatechange = () => {
@@ -270,7 +326,10 @@ export class RoomClient {
       mark = now
       return ms
     }
-    await pc.setLocalDescription(await pc.createOffer())
+    const offer = await pc.createOffer()
+    assertCurrent(pc)
+    await pc.setLocalDescription(offer)
+    assertCurrent(pc)
     // Cloudflare is ICE-lite: this browser sends the connectivity checks,
     // from whatever candidates it has, to the ones in Cloudflare's answer,
     // and Cloudflare learns this browser's address from them. So the offer
@@ -280,16 +339,21 @@ export class RoomClient {
     // cost the full timeout on every join, as some interface's STUN never
     // answers. The offer waits only for a first candidate, briefly, in case
     // one with none is refused.
-    const candidate = await firstCandidate(pc, ICE_CANDIDATE_WAIT_MS)
+    const candidate = await firstCandidate(pc, ICE_CANDIDATE_WAIT_MS, signal)
+    assertCurrent(pc)
     timings = {...roundAll(timings), ice_ms: lap(), ice_timed_out: !candidate}
 
     const mids = Object.fromEntries(entries.map(([source, entry]) => [source, entry.transceiver.mid]))
     const {sdp} = await this.push("publish", {sdp: pc.localDescription.sdp, mids})
+    assertCurrent(pc)
     timings.publish_ms = lap()
     await pc.setRemoteDescription({type: "answer", sdp})
-    await peerConnected(pc, CONNECT_TIMEOUT_MS)
+    assertCurrent(pc)
+    await peerConnected(pc, CONNECT_TIMEOUT_MS, signal)
+    assertCurrent(pc)
     timings.connect_ms = lap()
     await this.push("connected", {timings})
+    assertCurrent(pc)
     this.emit("timings", timings)
     for (const [source, entry] of entries) {
       if (entry.muted) this.push("mute", {source, muted: true}).catch(() => {})
@@ -297,13 +361,22 @@ export class RoomClient {
   }
 
   // The server lost this client's session: publish again on a new one.
-  async restartMedia() {
-    if (this.local.size === 0) return
+  async restartMedia(generation = this.generation) {
+    if (this.generation !== generation || this.local.size === 0) return
+    this.setPhase("republishing")
     this.clearRemote()
     this.pc?.close()
     this.pc = null
-    await this.connectMedia()
-    this.syncCapture()
+    try {
+      await this.connectMedia(generation)
+      if (this.generation === generation) {
+        this.setPhase("joined")
+        this.syncCapture()
+      }
+    } catch (error) {
+      if (this.generation === generation) this.setPhase("joined")
+      throw error
+    }
   }
 
   clearRemote() {
@@ -343,7 +416,14 @@ export class RoomClient {
   /** Turns the camera on: a track you give, or one from getUserMedia with these constraints. */
   async startCamera(trackOrConstraints = true) {
     if (trackOrConstraints instanceof MediaStreamTrack) return this.publish({camera: trackOrConstraints})
+    if (this.state !== "joined") throw new Error(`can't publish while ${this.state}`)
+    if (this.local.has("camera")) throw new Error("camera is already published")
+    const generation = this.generation
     const stream = await navigator.mediaDevices.getUserMedia({video: trackOrConstraints})
+    if (this.generation !== generation || this.state !== "joined" || this.local.has("camera")) {
+      stream.getTracks().forEach((t) => t.stop())
+      throw new Error(this.state !== "joined" ? `can't publish while ${this.state}` : "camera is already published")
+    }
     return this.publish({camera: stream.getVideoTracks()[0]}, {owned: true})
   }
 
@@ -353,13 +433,23 @@ export class RoomClient {
    * browser's own "Stop sharing" button unpublishes both.
    */
   async shareScreen(options = {video: true, audio: true}) {
+    if (this.state !== "joined") throw new Error(`can't publish while ${this.state}`)
+    if (this.local.has("screen")) throw new Error("screen is already published")
+    const generation = this.generation
     const stream = await navigator.mediaDevices.getDisplayMedia(options)
+    if (this.generation !== generation || this.state !== "joined" || this.local.has("screen")) {
+      stream.getTracks().forEach((t) => t.stop())
+      throw new Error(this.state !== "joined" ? `can't publish while ${this.state}` : "screen is already published")
+    }
     const [video] = stream.getVideoTracks()
     const [audio] = stream.getAudioTracks()
     const tracks = audio ? {screen: video, screen_audio: audio} : {screen: video}
     video.addEventListener("ended", () => {
+      if (this.generation !== generation || this.local.get("screen")?.track !== video) return
       this.stop("screen").catch(() => {})
-      if (audio) this.stop("screen_audio").catch(() => {})
+      if (audio && this.local.get("screen_audio")?.track === audio) {
+        this.stop("screen_audio").catch(() => {})
+      }
     })
     return this.publish(tracks, {owned: true})
   }
@@ -382,10 +472,21 @@ export class RoomClient {
 
     try {
       await request
+      for (const source of sources) {
+        const entry = this.local.get(source)
+        if (entry?.ready === request) entry.ready = null
+      }
       this.syncCapture()
     } catch (error) {
       // The session is being published again from scratch, these included.
-      if (error.message === "republishing") return
+      if (error.message === "republishing") {
+        for (const source of sources) {
+          const entry = this.local.get(source)
+          if (entry?.ready === request) entry.ready = null
+        }
+        this.syncCapture()
+        return
+      }
       for (const source of sources) {
         const entry = this.local.get(source)
         if (entry?.ready !== request) continue
@@ -454,12 +555,22 @@ export class RoomClient {
   // -- signaling --
 
   serially(fn) {
-    this.queue = this.queue.then(fn).catch((error) => this.emit("error", error))
+    const generation = this.generation
+    this.queue = this.queue
+      .then(() => {
+        if (this.generation !== generation) return
+        return fn()
+      })
+      .catch((error) => {
+        if (this.generation !== generation) return
+        this.emit("error", error)
+      })
     return this.queue
   }
 
   async onRenegotiate({op_id, sdp}) {
     const pc = this.pc
+    if (!pc) return
     const safeSdp = dropConflictingExtmaps(pc, sdp)
     await pc.setRemoteDescription({type: "offer", sdp: safeSdp})
     await pc.setLocalDescription(await pc.createAnswer())
@@ -470,6 +581,7 @@ export class RoomClient {
   // transceivers and offer them.
   async onPush({op_id, sources}) {
     const pc = this.pc
+    if (!pc) return
     const added = []
     for (const source of sources) {
       const entry = this.local.get(source)
@@ -493,11 +605,16 @@ export class RoomClient {
     }
     // The server pulls them for others once they flow.
     await this.push("connected", {})
+    for (const [source] of added) {
+      const entry = this.local.get(source)
+      if (entry?.muted) this.push("mute", {source, muted: true}).catch(() => {})
+    }
     this.syncCapture()
   }
 
   async onClose({op_id, mids}) {
     const pc = this.pc
+    if (!pc) return
     for (const t of pc.getTransceivers()) {
       if (mids.includes(t.mid)) t.stop()
     }
@@ -507,11 +624,21 @@ export class RoomClient {
   }
 
   onTracks({added, removed, reset}) {
+    if (!this.pc) return
     // After a reconnect the server sends everything this client hears: drop
     // what it didn't mention, and keep what's unchanged playing as it is.
     if (reset) {
       const now = new Map(added.map((info) => [info.mid, info]))
       removed = [...this.remote.keys()].filter((mid) => now.get(mid)?.track !== this.remote.get(mid).track)
+      for (const info of added) {
+        const existing = this.remote.get(info.mid)
+        if (existing && existing.track === info.track) {
+          existing.gain = info.gain
+          existing.source = info.source
+          existing.participant_id = info.participant_id
+          if (existing.element) existing.element.volume = info.gain
+        }
+      }
       added = added.filter((info) => this.remote.get(info.mid)?.track !== info.track)
     }
 
@@ -526,6 +653,8 @@ export class RoomClient {
     for (const info of added) {
       const transceiver = this.pc.getTransceivers().find((t) => t.mid === info.mid)
       if (!transceiver) continue
+      const existing = this.remote.get(info.mid)
+      if (existing) removeElement(existing.element)
       const stream = new MediaStream([transceiver.receiver.track])
       let element = null
       // Audio plays in a hidden element; video is for the app to show.
@@ -653,7 +782,13 @@ export class RoomClient {
     const tick = async () => {
       if (session.stopped || session.inFlight || this.generation !== generation) return
       const entry = this.local.get(source)
-      if (!entry || entry.muted || entry.track !== track || track.readyState !== "live") return
+      if (!entry || entry.muted || entry.track !== track || track.readyState !== "live") {
+        if (track.readyState !== "live") {
+          this.stopCaptureSource(source)
+          this.syncCapture()
+        }
+        return
+      }
       session.inFlight = true
       try {
         const frame = this.captureFrameFn
@@ -712,7 +847,10 @@ export class RoomClient {
   }
 
   teardown(reason) {
+    if (this.phase === "idle") return
     this.generation++
+    this.sessionAbort?.abort()
+    this.sessionAbort = null
     this.abortJoin?.()
     this.abortJoin = null
     if (this.onPageHide) {
@@ -729,6 +867,9 @@ export class RoomClient {
     this.local.clear()
     this.emit("local", {})
     this.stream = null
+    this.muted = false
+    this.participantId = null
+    this.iceServers = null
     const channel = this.channel
     this.channel = null
     if (reason !== "closed") channel?.leave()
@@ -738,11 +879,11 @@ export class RoomClient {
     this.queue = Promise.resolve()
     this.emit("participants", [])
     this.emit("workers", [])
+    this.setPhase("idle")
     // "left": leave() was called; "closed": the server removed this client;
     // "failed": join() failed. Either way the client can join again.
     this.emit("left", reason)
     if (reason === "closed") this.emit("error", new Error("removed from the room"))
-    this.setState("idle")
   }
 }
 
@@ -875,6 +1016,10 @@ async function captureBrowserFrame(track, {max_dimension = 1024, quality = 0.75}
     video.playsInline = true
     video.srcObject = new MediaStream([track])
     await video.play().catch(() => {})
+    if (session.stopped) {
+      video.srcObject = null
+      return null
+    }
     const canvas = document.createElement("canvas")
     session.helper = {video, canvas, ctx: canvas.getContext?.("2d")}
   }
@@ -905,39 +1050,58 @@ function roundAll(timings) {
 }
 
 // Resolves true once the local description has a candidate (or gathering
-// finished), false if `timeoutMs` passed first.
-function firstCandidate(pc, timeoutMs) {
+// finished), false if `timeoutMs` passed first or aborted.
+function firstCandidate(pc, timeoutMs, signal) {
   const ready = () => pc.iceGatheringState === "complete" || /^a=candidate:/m.test(pc.localDescription?.sdp || "")
   if (ready()) return Promise.resolve(true)
+  if (signal?.aborted || pc.connectionState === "closed") return Promise.resolve(false)
   return new Promise((resolve) => {
     const timer = setTimeout(() => done(false), timeoutMs)
     function done(found) {
       clearTimeout(timer)
       pc.removeEventListener("icecandidate", check)
       pc.removeEventListener("icegatheringstatechange", check)
+      pc.removeEventListener("connectionstatechange", onClose)
+      signal?.removeEventListener("abort", onAbort)
       resolve(found)
     }
     function check() {
       if (ready()) done(true)
     }
+    function onClose() {
+      if (pc.connectionState === "closed") done(false)
+    }
+    function onAbort() {
+      done(false)
+    }
     pc.addEventListener("icecandidate", check)
     pc.addEventListener("icegatheringstatechange", check)
+    pc.addEventListener("connectionstatechange", onClose)
+    signal?.addEventListener("abort", onAbort, {once: true})
   })
 }
 
-function peerConnected(pc, timeoutMs) {
+function peerConnected(pc, timeoutMs, signal) {
   if (pc.connectionState === "connected") return Promise.resolve()
+  if (pc.connectionState === "failed") return Promise.reject(new Error("connection to Cloudflare failed"))
+  if (pc.connectionState === "closed" || signal?.aborted) return Promise.reject(new Error("left while joining"))
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => finish(new Error("connection to Cloudflare timed out")), timeoutMs)
     function finish(error) {
       clearTimeout(timer)
       pc.removeEventListener("connectionstatechange", check)
+      signal?.removeEventListener("abort", onAbort)
       error ? reject(error) : resolve()
     }
     function check() {
       if (pc.connectionState === "connected") finish()
       else if (pc.connectionState === "failed") finish(new Error("connection to Cloudflare failed"))
+      else if (pc.connectionState === "closed") finish(new Error("left while joining"))
+    }
+    function onAbort() {
+      finish(new Error("left while joining"))
     }
     pc.addEventListener("connectionstatechange", check)
+    signal?.addEventListener("abort", onAbort, {once: true})
   })
 }

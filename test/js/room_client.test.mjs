@@ -988,6 +988,75 @@ describe("leaving", () => {
     await idle.room.leave()
     assert.deepEqual(idle.events, [])
   })
+
+  test("state is already idle when left fires, so listeners can rejoin immediately", async () => {
+    const {room, socket} = await join()
+    let stateInLeft = null
+    let rejoined = null
+    room.on("left", () => {
+      stateInLeft = room.state
+      rejoined = room.join()
+    })
+
+    await room.leave()
+    assert.equal(stateInLeft, "idle")
+    assert.equal(room.state, "joining")
+
+    const ch2 = socket.channels[1]
+    ch2.joinPush.reply("ok", joinReply({participant_id: "p2"}))
+    ;(await ch2.next("publish")).reply("ok", {sdp: "answer-2"})
+    ;(await ch2.next("connected")).reply("ok", {})
+    await rejoined
+    assert.equal(room.state, "joined")
+    assert.equal(room.participantId, "p2")
+  })
+
+  test("a channel rejoin while opening local media does not emit reconnected before joined", async () => {
+    browser.devices.prompting = true
+    const {room, socket, emitted} = client()
+    const joining = room.join()
+    const channel = socket.channels[0]
+    channel.joinPush.reply("ok", joinReply({resume_token: "tok-1"}))
+    await settle()
+
+    // Socket drops and rejoins before getUserMedia resolves.
+    channel.joinPush.reply("ok", joinReply({resume_token: "tok-2", resumed: false}))
+    assert.deepEqual(emitted("reconnected"), [])
+
+    browser.devices.allow()
+    ;(await channel.next("publish")).reply("ok", {sdp: "answer-1"})
+    ;(await channel.next("connected")).reply("ok", {})
+    await joining
+
+    assert.equal(room.state, "joined")
+    assert.equal(room.resumeToken, "tok-2")
+    assert.deepEqual(emitted("reconnected"), [])
+  })
+
+  test("leaving during startCamera stops the acquired camera track", async () => {
+    const {room} = await join()
+    browser.devices.prompting = true
+    const camPromise = room.startCamera()
+    await settle()
+
+    await room.leave()
+    browser.devices.allow()
+    await assert.rejects(camPromise, /can't publish while idle/)
+    const stream = browser.devices.streams.at(-1)
+    assert.deepEqual(
+      stream.getTracks().map((t) => t.readyState),
+      ["ended"],
+    )
+  })
+
+  test("queued signaling ops from a left session do not emit errors after leave", async () => {
+    const {room, channel, emitted} = await join()
+    channel.emit("renegotiate", {op_id: "op1", sdp: remoteOffer({1: "audio"})})
+    channel.emit("renegotiate", {op_id: "op2", sdp: remoteOffer({2: "audio"})})
+    await room.leave()
+    await settle()
+    assert.deepEqual(emitted("error"), [])
+  })
 })
 
 describe("the room", () => {

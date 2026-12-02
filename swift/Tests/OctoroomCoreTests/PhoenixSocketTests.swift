@@ -81,4 +81,48 @@ import Testing
     await #expect(throws: OctoroomError.channelClosed) { try await pushing.value }
     await #expect(throws: OctoroomError.channelClosed) { try await channel.push("again") }
   }
+
+  @Test func socketDropFailsInFlightPushesImmediatelyInsteadOfHangingUntilTimeout() async throws {
+    let server = FakeServer()
+    let socket = socket(server)
+    socket.connect()
+    let channel = socket.channel("room:a")
+    channel.join { _ in }
+    server.reply(try await server.next("phx_join"))
+    let pushing = Task { try await channel.push("hello", timeout: .seconds(30)) }
+    _ = try await server.next("hello")
+
+    // Dropping the transport fails the in-flight push immediately.
+    server.current.drop()
+    await #expect(throws: OctoroomError.channelClosed) { try await pushing.value }
+  }
+
+  @Test func disconnectClearsUnsentBufferSoReconnectDoesNotSendDuplicateJoins() async throws {
+    let server = FakeServer()
+    var first = true
+    let socket = PhoenixSocket(
+      endpoint: URL(string: "ws://localhost:4000/socket")!, heartbeatInterval: .seconds(3600),
+      reconnectAfter: { _ in .milliseconds(5) },
+      transport: { url in
+        let t = FakeTransport(url: url, server: server)
+        if first {
+          t.autoOpen = false
+          first = false
+        }
+        server.transports.append(t)
+        return t
+      })
+    socket.connect()
+    let channel = socket.channel("room:a")
+    channel.join { _ in }
+
+    // Disconnect before the first transport opens: buffered phx_join is cleared.
+    socket.disconnect()
+    socket.connect()
+
+    let rejoin = try await server.next("phx_join")
+    server.reply(rejoin)
+    // No duplicate stale phx_join from the earlier aborted attempt.
+    #expect(await !server.sends("phx_join", within: .milliseconds(30)))
+  }
 }

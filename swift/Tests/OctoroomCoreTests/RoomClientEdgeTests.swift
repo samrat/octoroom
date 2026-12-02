@@ -164,6 +164,50 @@ import Testing
     try await until { h.room.tracks.count == 1 }
     #expect(h.room.tracks[0].mid == "r1")
   }
+
+  @Test func midJoinRejoinWhileOpeningMediaDoesNotEmitPrematureReconnected() async throws {
+    let h = Harness()
+    var release: CheckedContinuation<Void, Never>?
+    h.engine.beforeOpen = { await withCheckedContinuation { release = $0 } }
+    let joining = Task { try await h.room.join() }
+
+    let firstJoin = try await h.server.next("phx_join")
+    h.server.reply(firstJoin, Harness.joinReply)
+    try await until("the prompt") { release != nil }
+
+    // Socket drops and rejoins while still opening local media.
+    h.server.current.drop()
+    let secondJoin = try await h.server.next("phx_join", timeout: .seconds(1))
+    var reply2 = Harness.joinReply
+    if case .object(var obj) = reply2 {
+      obj["resume_token"] = .string("tok-2")
+      obj["resumed"] = .bool(false)
+      reply2 = .object(obj)
+    }
+    h.server.reply(secondJoin, reply2)
+    try await until { h.room.resumeToken == "tok-2" }
+
+    // Must not emit `.reconnected` before initial join completes.
+    #expect(!h.events.contains { if case .reconnected = $0 { true } else { false } })
+
+    release!.resume()
+    try await h.publishMedia()
+    _ = try await joining.value
+    #expect(h.room.state == .joined)
+    #expect(!h.events.contains { if case .reconnected = $0 { true } else { false } })
+  }
+
+  @Test func closedPeerConnectionFailsJoinImmediatelyWithoutWaitingForTimeout() async throws {
+    let h = Harness()
+    let joining = Task { try await h.room.join() }
+    h.server.reply(try await h.server.next("phx_join"), Harness.joinReply)
+    h.server.reply(try await h.server.next("publish"), ["sdp": "answer"])
+    try await until { h.engine.pc.remoteSDP == "answer" }
+    h.engine.pc.setState(.closed)
+
+    await #expect(throws: OctoroomError.channelClosed) { _ = try await joining.value }
+    #expect(h.room.state == .idle)
+  }
 }
 
 @MainActor
